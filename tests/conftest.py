@@ -92,17 +92,6 @@ _base_parser_mod.BaseParser = BaseParser
 _base_parser_mod.PARSER_SIGNALS_FAILURE = PARSER_SIGNALS_FAILURE
 sys.modules['app.utility.base_parser'] = _base_parser_mod
 
-# -- app.objects.c_agent --
-_agent_mod = types.ModuleType('app.objects.c_agent')
-
-
-class Agent:
-    RESERVED = ['#{server}', '#{group}', '#{paw}', '#{location}']
-
-
-_agent_mod.Agent = Agent
-sys.modules['app.objects.c_agent'] = _agent_mod
-
 # -- app.service.auth_svc --
 _auth_svc_mod = types.ModuleType('app.service.auth_svc')
 _auth_svc_mod.for_all_public_methods = lambda fn: lambda cls: cls

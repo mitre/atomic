@@ -1,8 +1,10 @@
+import glob
 import hashlib
 import json
 import os
 import re
 import pytest
+import yaml
 from collections import defaultdict
 from unittest.mock import patch, MagicMock, AsyncMock, mock_open
 
@@ -447,7 +449,7 @@ class TestUseDefaultInputs:
         assert got[1] == []
 
     def test_use_default_inputs_reserved_parameter(self, atomic_svc, atomic_test):
-        """Commands with reserved parameters (#{server}, #{paw}, etc.) should be left untouched."""
+        """A variable that the test does not declare, such as #{server} or #{paw}, is left for Caldera to fill in."""
         got = atomic_svc._use_default_inputs(test=atomic_test, platform='linux',
                                              string_to_analyse='curl #{server}/file')
         assert got[0] == 'curl #{server}/file'
@@ -464,29 +466,53 @@ class TestUseDefaultInputs:
                                              string_to_analyse='nc -l #{port}')
         assert got[0] == 'nc -l 8080'
 
+    @pytest.mark.parametrize('command, expected', [
+        ('net localgroup #{user} /add', 'net localgroup alice /add'),
+        ('curl #{server}/#{user}', 'curl #{server}/alice'),
+        ('net group "#{group}" #{user}', 'net group "Domain Admins" alice'),
+        ('ping server; echo #{undeclared}', 'ping server; echo #{undeclared}'),
+        ('login #{user} #{password}', 'login alice #{password}'),
+        ('type #{file}', 'type C:\\alice.txt'),
+        ('echo #{itself}', 'echo #{itself}'),
+    ], ids=['word_of_a_reserved_name', 'beside_a_reserved_variable', 'own_input_with_a_reserved_name',
+            'undeclared', 'without_a_default', 'default_with_another_input', 'default_that_names_itself'])
+    def test_use_default_inputs_fills_in_what_has_a_default(self, atomic_svc, command, expected):
+        test = {'input_arguments': {'user': {'default': 'alice'}, 'group': {'default': 'Domain Admins'},
+                                    'password': {'default': None}, 'file': {'default': 'C:\\#{user}.txt'},
+                                    'itself': {'default': '#{itself}'}}}
+        assert atomic_svc._use_default_inputs(test, 'windows', command) == (expected, [])
 
-# ============================================================================
-# has_reserved_parameter
-# ============================================================================
 
-class TestHasReservedParameter:
-    def test_has_server(self, atomic_svc):
-        assert atomic_svc._has_reserved_parameter('#{server}/api')
+class TestEveryAtomicTestOnDisk:
+    """Checks what the import makes of every test in the Atomic Red Team repository of this Caldera."""
 
-    def test_has_paw(self, atomic_svc):
-        assert atomic_svc._has_reserved_parameter('agent #{paw}')
+    AT_LEAST = 1614  # automated tests in the repository of August 2024; it only grows
 
-    def test_has_group(self, atomic_svc):
-        assert atomic_svc._has_reserved_parameter('#{group}')
-
-    def test_has_location(self, atomic_svc):
-        assert atomic_svc._has_reserved_parameter('#{location}/file')
-
-    def test_no_reserved(self, atomic_svc):
-        assert not atomic_svc._has_reserved_parameter('echo hello')
-
-    def test_custom_variable_not_reserved(self, atomic_svc):
-        assert not atomic_svc._has_reserved_parameter('#{custom_var}')
+    async def test_a_command_holds_the_defaults_of_its_test(self, atomic_svc, monkeypatch):
+        repository = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'atomic-red-team')
+        files = sorted(glob.glob(os.path.join(repository, 'atomics', 'T*', 'T*.yaml')))
+        if not files:
+            pytest.skip('Atomic Red Team was not downloaded')
+        atomic_svc.repo_dir = repository
+        monkeypatch.setattr(atomic_svc, '_handle_attachment', os.path.basename)
+        checked, wrong = 0, []
+        for file in files:
+            with open(file, encoding='utf-8') as f:
+                tests = yaml.safe_load(f)['atomic_tests']
+            for test in (t for t in tests if t['executor']['name'] != 'manual'):
+                checked += 1
+                defaults = {name: value.get('default') for name, value in (test.get('input_arguments') or {}).items()}
+                for part in ('command', 'cleanup_command'):
+                    text = test['executor'].get(part) or ''
+                    for platform in test['supported_platforms']:
+                        ready, _ = await atomic_svc._prepare_cmd(test, PLATFORMS.get(platform, 'unknown'),
+                                                                 EXECUTORS.get(test['executor']['name'], 'unknown'), text)
+                        still_open = {name for _, name in RE_VARIABLE.findall(ready)}
+                        wrong += [(file, test['name'], part, name) for name in still_open if defaults.get(name) is not None]
+                        if 'None' in ready and 'None' not in text + ''.join(map(str, filter(None, defaults.values()))):
+                            wrong.append((file, test['name'], part, 'None'))
+        assert checked >= self.AT_LEAST
+        assert wrong == []
 
 
 # ============================================================================

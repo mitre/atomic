@@ -11,7 +11,6 @@ from subprocess import DEVNULL, PIPE, CalledProcessError, run
 
 from app.utility.base_world import BaseWorld
 from app.utility.base_service import BaseService
-from app.objects.c_agent import Agent
 
 PLATFORMS = dict(windows='windows', macos='darwin', linux='linux')
 EXECUTORS = dict(command_prompt='cmd', sh='sh', powershell='psh', bash='sh')
@@ -226,27 +225,22 @@ class AtomicService(BaseService):
 
         return string_to_analyse, payloads
 
-    def _has_reserved_parameter(self, command):
-        return any(reserved in command for reserved in Agent.RESERVED)
-
     def _use_default_inputs(self, test, platform, string_to_analyse):
         """
         Look if variables are used in `string_to_analyse`, and if any variable was given
-        a default value, use it.
+        a default value, use it. Any other variable stays as it is, for Caldera to fill in.
         """
 
         payloads = []
         defaults = dict((key, val) for key, val in test.get('input_arguments', dict()).items())
-        if self._has_reserved_parameter(string_to_analyse):
-            return string_to_analyse, payloads
-        while RE_VARIABLE.search(string_to_analyse):
-            full_var_str, varname = RE_VARIABLE.search(string_to_analyse).groups()
-            default_var = str(defaults.get(varname, dict()).get('default'))
+        for _ in defaults:  # a default can name another input, so look again, at most once for each input
+            for full_var_str, varname in dict.fromkeys(RE_VARIABLE.findall(string_to_analyse)):
+                default_var = defaults.get(varname, dict()).get('default')
 
-            if default_var is not None:
-                default_var, new_payloads = self._catch_path_to_atomics_folder(default_var, platform)
-                payloads.extend(new_payloads)
-                string_to_analyse = string_to_analyse.replace(full_var_str, default_var)
+                if default_var is not None:
+                    default_var, new_payloads = self._catch_path_to_atomics_folder(str(default_var), platform)
+                    payloads.extend(new_payloads)
+                    string_to_analyse = string_to_analyse.replace(full_var_str, default_var)
 
         return string_to_analyse, payloads
 
