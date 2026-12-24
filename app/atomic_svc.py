@@ -280,9 +280,11 @@ class AtomicService(BaseService):
 
     @staticmethod
     def _remove_shell_comments(command_lines, executor):
-        """Remove lines that start with a # comment. Also remove trailing comments."""
+        """Remove lines that start with a # comment. Also remove trailing comments. The # of a variable starts no comment."""
+        comment = r'#(?!{)'
+
         def _starts_with_comment(line):
-            return re.match(r'^\s*#', line)
+            return re.match(r'^\s*' + comment, line)
 
         def _remove_escaped_quotes(line):
             regex = r'`("|\')' if executor == 'psh' else r'\\(\'|")'
@@ -311,7 +313,7 @@ class AtomicService(BaseService):
             return False
 
         def _remove_trailing_comment(line):
-            trailing_comment_regex = r'(;|\s)\s*#'
+            trailing_comment_regex = r'(;|\s)\s*' + comment
             for match in re.finditer(trailing_comment_regex, line):
                 # Check if the trailing comment is actually part of a closed quote group
                 removed_escaped_quotes = _remove_escaped_quotes(line[0:match.end()])

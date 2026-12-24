@@ -488,7 +488,8 @@ class TestEveryAtomicTestOnDisk:
 
     AT_LEAST = 1614  # automated tests in the repository of August 2024; it only grows
 
-    async def test_a_command_holds_the_defaults_of_its_test(self, atomic_svc, monkeypatch):
+    async def test_a_command_holds_every_input_of_its_test(self, atomic_svc, monkeypatch):
+        """An input is filled in with its default. One without a default stays open for Caldera, and nothing is cut off there."""
         repository = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'atomic-red-team')
         files = sorted(glob.glob(os.path.join(repository, 'atomics', 'T*', 'T*.yaml')))
         if not files:
@@ -509,6 +510,8 @@ class TestEveryAtomicTestOnDisk:
                                                                  EXECUTORS.get(test['executor']['name'], 'unknown'), text)
                         still_open = {name for _, name in RE_VARIABLE.findall(ready)}
                         wrong += [(file, test['name'], part, name) for name in still_open if defaults.get(name) is not None]
+                        without_default = {name for _, name in RE_VARIABLE.findall(text) if defaults.get(name) is None}
+                        wrong += [(file, test['name'], part, name) for name in without_default - still_open]
                         if 'None' in ready and 'None' not in text + ''.join(map(str, filter(None, defaults.values()))):
                             wrong.append((file, test['name'], part, 'None'))
         assert checked >= self.AT_LEAST
@@ -668,6 +671,17 @@ class TestPrepareCmd:
         )
         assert cmd == ''
         assert payloads == []
+
+    @pytest.mark.parametrize('executor', sorted(set(EXECUTORS.values())))
+    @pytest.mark.parametrize('command', ['tool #{flags} /outfile:#{out}', '#{flags} -v', 'tool;#{flags}', 'tool "a b" #{flags}'])
+    async def test_an_input_without_a_default_cuts_nothing_off(self, atomic_svc, command, executor):
+        test = {'input_arguments': {'flags': {'default': None}, 'out': {}}}
+        assert await atomic_svc._prepare_cmd(test, 'windows', executor, command) == (command, [])
+
+    @pytest.mark.parametrize('executor', ['sh', 'psh'])
+    async def test_a_comment_behind_an_input_is_removed(self, atomic_svc, executor):
+        command = 'tool #{flags} # needs #{out}\n# #{out}'
+        assert await atomic_svc._prepare_cmd({}, 'windows', executor, command) == ('tool #{flags}', [])
 
 
 # ============================================================================
