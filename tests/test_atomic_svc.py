@@ -378,12 +378,28 @@ class TestHandleMultilineCommands:
 
     @pytest.mark.parametrize('sign', string.punctuation)
     def test_no_sign_at_the_end_of_a_command_takes_in_the_next_one(self, sign):
-        """The next line is a command of its own."""
-        goes_on = sign in '({,|`'
+        """The next line is a command of its own. Only a quote without a partner and a & leave open what follows."""
+        goes_on, not_clear = sign in '({,|`', sign in '"\'&'
         for argument in ('b', '"b"', "'b'", '$b', '$b.c', '$b[0]', '(b)', '-b', 'b ', '"b" ', '$b ', '(b (c)) '):
             for line in (f'a {argument}{sign}', f'$z = a {argument}{sign}', f'if ($z) {{ a {argument}{sign}', f'z | a {argument}{sign}'):
-                joined = AtomicService._handle_multiline_commands(f'{line}\nthe_command 1', 'psh')
+                try:
+                    joined = AtomicService._handle_multiline_commands(f'{line}\nthe_command 1', 'psh')
+                except ExtractionError:
+                    assert not_clear, line
+                    continue
                 assert goes_on or re.search(r';\s*the_command 1$', joined), line
+
+    UNCLEAR = [
+        *(f'"a" {operator}\n$b' for operator in ('-f', '-as', '-is', '-isnot', '-band', '-bor', '-bxor', '-bnot', '-shl', '-shr', '-', '*', '/', '%', '==')),
+        '"a"+\n$b', '$a+\n$b', '1..\n5', '$a + 5.\nb',
+        '[OutputType([int])]\n[CmdletBinding()]\nparam()', 'if\n($a) { 1 }', 'try { 1 } catch\n[A] { 2 }', 'function F\n($a) { 1 }', 'return $a.\nLength',
+        'a "$(\n"b"\n)"', 'a \u201cit\'s\u201d\nb', 'a \u201cit\'s\u201d\nb \u201cit\'s\u201d', 'a "b\nc'
+    ]
+
+    @pytest.mark.parametrize('text', UNCLEAR)
+    def test_a_text_that_is_not_clear_is_not_joined(self, text):
+        with pytest.raises(ExtractionError):
+            AtomicService._handle_multiline_commands(text, 'psh')
 
     @pytest.mark.parametrize('commands, want', [
         ('if false\nthen\n  echo 1\nelse\n  echo 2\nfi\necho 3', '2\n3\n'), ('if false; then echo 1; else\necho 2\nfi', '2\n'),
@@ -602,7 +618,7 @@ class TestEveryAtomicTestOnDisk:
 
     AT_LEAST = 1614  # automated tests in the repository of August 2024; it only grows
     AT_LEAST_WITH_PREREQS = 468  # those of them with a prereq that can be installed without a person
-    AT_LEAST_IN_POWERSHELL = 1960  # commands, cleanups and parts of a prereq
+    AT_LEAST_IN_POWERSHELL = 1958  # commands, cleanups and parts of a prereq. Two more have a quote that never ends: they are not joined
 
     @pytest.fixture
     def tests_on_disk(self, atomic_svc, monkeypatch):
@@ -649,8 +665,11 @@ class TestEveryAtomicTestOnDisk:
             texts = [executor.get('command'), executor.get('cleanup_command')] if executor['name'] == 'powershell' else []
             texts += prereqs if (test.get('dependency_executor_name') or executor['name']) == 'powershell' else []
             for text in filter(None, texts):
+                try:
+                    joined = AtomicService._handle_multiline_commands(text, 'psh')
+                except ExtractionError:
+                    continue
                 found += 1
-                joined = AtomicService._handle_multiline_commands(text, 'psh')
                 code, same_text = text, True
                 for part in [match[0] for match in quoted_or_comment.finditer(text) if '\n' in match[0] and match[0].strip()[0] != '#']:
                     on_one_line = AtomicService._powershell_text_on_one_line(part)
@@ -853,6 +872,17 @@ class TestPrepareCmd:
     async def test_a_comment_behind_an_input_is_removed(self, atomic_svc, executor):
         command = 'tool #{flags} # needs #{out}\n# #{out}'
         assert await atomic_svc._prepare_cmd({}, 'windows', executor, command) == ('tool #{flags}', [])
+
+    @pytest.mark.parametrize('text', TestHandleMultilineCommands.UNCLEAR)
+    async def test_a_text_that_is_not_clear_stays_as_it_was(self, atomic_svc, caplog, text):
+        """There is a ; behind each line, and the log names the test."""
+        assert await atomic_svc._prepare_cmd({'name': 'the_test'}, 'windows', 'psh', text) == (text.replace('\n', '; '), [])
+        assert [record.levelname for record in caplog.records] == ['WARNING'] and 'the_test' in caplog.text
+
+    async def test_a_text_on_one_line_is_always_clear(self, atomic_svc, caplog):
+        for line in ('a \u201cb\u201d', 'a b\'s', '"a" -f', 'a.'):
+            assert await atomic_svc._prepare_cmd({'name': 'the_test'}, 'windows', 'psh', f'{line}\n') == (line, [])
+        assert not caplog.records
 
 
 # ============================================================================

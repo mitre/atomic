@@ -24,6 +24,7 @@ RE_PSH_SINGLE_QUOTE = re.compile("(['\u2018\u2019\u201a\u201b])")  # all of them
 RE_PSH_TEXT = re.compile(r'''@(["'])[^\S\n]*(?=\n).*?\n\1@|"(?:`.|""|[^"`])*"|'(?:''|[^'])*'|<#.*?#>|(?<![^\s;])#(?!{)[^\n]*|`.''', re.DOTALL)
 RE_PSH_BRACKET = re.compile(r'`.|\bdo\s*{|[$@]?\(|[{})]', re.IGNORECASE)
 PSH_OPERATORS = 'and|or|xor|not|[ci]?(?:eq|ne|[gl][et]|(?:not)?(?:like|match|contains|in)|replace|split|join)'
+PSH_OTHER_OPERATORS = 'f|as|is|isnot|band|bor|bxor|bnot|shl|shr'
 PSH_KEYWORDS = r'if|else|elseif|do|while|until|for|foreach|switch|try|catch|finally|trap|param|function\s+[\w-]+'  # no statement ends behind them
 # The next ones look at a line of PowerShell without its comments and texts, the line break and the line behind it.
 # A command that ends with its line. A sign or a word such as -and at its end is only an argument.
@@ -34,8 +35,12 @@ RE_PSH_GOES_ON = re.compile(r'(?:(?<!`)[({,|]|(?:(?:^|[;{])\s*[\w-]+|[\s\0)\]}]|
                             r'\n(?:[{|]|(?:else|elseif|catch|finally|until|param)\b)' % PSH_OPERATORS, re.IGNORECASE)
 # An expression that ends with a . and goes on with a name
 RE_PSH_NAME_FOLLOWS = re.compile(r'(?:^|[;{=])\s*(?=[$(\[\0])(?:\${[^{}]*}|[^;{}|=])*(?:(?<=[\0)\]}])|\$[\w:.]+)\.\n')
+# A line that may go on or not
+RE_PSH_NOT_CLEAR = re.compile(r'(?:(?<!\+)\+|(?<!-)-|[*/%%=.:?&[]|(?:^|[\s;}])(?:%s)|\s-(?:%s)|^\s*\[[\w.]+\(.*\)\])\n'
+                              % (PSH_KEYWORDS, PSH_OTHER_OPERATORS), re.IGNORECASE)
+RE_PSH_LONE_QUOTE = re.compile('(?<!`)["\'\u2018-\u201e]')
 PSH_CODE = r'''"[^"]*"|'[^']*'|[^()"']'''  # inside of $( ), apart from more brackets
-RE_PSH_IN_TEXT = re.compile(r'(?P<code>\$\((?:%s|\((?:%s|\((?:%s)*\))*\))*\))|(?P<line>`?\n)|(?P<tick>`.)|(?P<quote>["\u201c\u201d\u201e])' % ((PSH_CODE,) * 3))
+RE_PSH_IN_TEXT = re.compile(r'(?P<code>\$\((?:%s|\((?:%s|\((?:%s)*\))*\))*\))|(?P<open>\$\()|(?P<line>`?\n)|(?P<tick>`.)|(?P<quote>["\u201c\u201d\u201e])' % ((PSH_CODE,) * 3))
 RE_PRINTS = re.compile(r'\s*(?:(?:echo|write-host|write-output|exit)(?![\w-])[^<>|&(]*)?', re.IGNORECASE)  # a command that only prints a text
 RE_VARIABLE = re.compile('(#{(.*?)})', re.DOTALL)
 PREFIX_HASH_LEN = 6
@@ -269,6 +274,10 @@ class AtomicService(BaseService):
 
     @staticmethod
     def _handle_multiline_commands(cmd, executor):
+        """
+        Return the lines of a command joined into one.
+        :raises ExtractionError: If it is not clear where each statement or text of PowerShell ends
+        """
         texts = []
 
         def _put_aside(match):
@@ -280,6 +289,7 @@ class AtomicService(BaseService):
             texts.append(AtomicService._powershell_text_on_one_line(match[0]) if '\n' in match[0] else match[0])
             return f'\0{len(texts) - 1}\0'
 
+        on_several_lines = '\n' in cmd.strip()
         if executor == 'psh':
             cmd = RE_PSH_TEXT.sub(_put_aside, cmd)
         command_lines = cmd.strip().split("\n")
@@ -287,6 +297,8 @@ class AtomicService(BaseService):
             return ' && '.join(AtomicService._remove_dos_comment_lines(command_lines))
         else:
             command_lines = AtomicService._remove_shell_comments(command_lines, executor)
+            if executor == 'psh' and on_several_lines and any(map(RE_PSH_LONE_QUOTE.search, command_lines)):
+                raise ExtractionError
             joined = AtomicService._concatenate_shell_commands(command_lines, executor)
             return re.sub('\0([0-9]+)\0', lambda match: texts[int(match[1])], joined)
 
@@ -314,6 +326,7 @@ class AtomicService(BaseService):
         """
         Return a text of PowerShell with `n for each line break, because an agent gets a command without its line breaks.
         :param text: Text on several lines, with its quotes: "", '', @""@ or @''@
+        :raises ExtractionError: If a $( in the text has no end
         """
         in_lines = text[0] == '@'  # then a quote inside of the text is an ordinary character
         content = text[text.index('\n') + 1:-3] if in_lines else text[1:-1]
@@ -322,6 +335,8 @@ class AtomicService(BaseService):
             return '"%s"' % content.replace('\n', '`n')
 
         def _keep_meaning(match):
+            if match['open']:
+                raise ExtractionError
             if match['line']:
                 return '`n'
             if match['code']:
@@ -336,6 +351,7 @@ class AtomicService(BaseService):
         Return what stands behind each line of PowerShell when it is joined with the next one: a ; if a statement ends there,
         a space if it goes on, and nothing behind a . that asks for a name.
         :param lines: Lines of the command, without comments and without texts in quotes
+        :raises ExtractionError: If a line does not show whether its statement goes on
         """
         separators, opened, closed, start = [], [], '', ''
         for line, following in zip(lines, lines[1:]):
@@ -357,6 +373,8 @@ class AtomicService(BaseService):
                 separators.append(' ')
             elif RE_PSH_NAME_FOLLOWS.search(pair):
                 separators.append('')
+            elif RE_PSH_NOT_CLEAR.search(pair):
+                raise ExtractionError
             else:
                 separators.append('; ')
         return separators
@@ -430,7 +448,12 @@ class AtomicService(BaseService):
         payloads.extend(new_payloads)
         cmd, new_payloads = self._catch_path_to_atomics_folder(cmd, platform)
         payloads.extend(new_payloads)
-        cmd = self._handle_multiline_commands(cmd, executor)
+        try:
+            cmd = self._handle_multiline_commands(cmd, executor)
+        except ExtractionError:
+            self.log.warning(f'Unable to tell where each PowerShell statement of "{test["name"]}" ends. Defaulting to a ; behind '
+                             f'each line - this may cause the produced ability to behave unexpectedly.')
+            cmd = self._concatenate_shell_commands(self._remove_shell_comments(cmd.strip().split('\n'), executor))
         return cmd, payloads
 
     async def _prepare_executor(self, test, platform, executor):
