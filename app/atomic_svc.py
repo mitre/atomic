@@ -3,6 +3,7 @@ import glob
 import hashlib
 import os
 import re
+import shlex
 import shutil
 import yaml
 
@@ -14,7 +15,13 @@ from app.utility.base_service import BaseService
 
 PLATFORMS = dict(windows='windows', macos='darwin', linux='linux')
 EXECUTORS = dict(command_prompt='cmd', sh='sh', powershell='psh', bash='sh')
+OWN_SHELL = dict(cmd='cmd /c', sh='sh -c', bash='bash -c',  # starts a script in a new shell
+                 psh='powershell -ExecutionPolicy Bypass -command')
+LINKS = dict(cmd=('cmd', 'psh'), psh=('cmd', 'psh'), sh=('sh', 'bash'))  # executor of a command: shells for its prereqs
+CMD_SPECIAL = '&|<>()^'  # characters with a meaning of their own in cmd
+RE_PSH_SINGLE_QUOTE = re.compile("(['\u2018\u2019\u201a\u201b])")  # all of them end a text in single quotes
 RE_PSH_GOES_ON = re.compile(r'(\belse\s*\n|\n\s*(else|elseif|catch|finally)\b)', re.IGNORECASE)  # one statement on two lines
+RE_ECHO_TO_FILE = re.compile(r'echo "[^"]*"\s*>')
 RE_VARIABLE = re.compile('(#{(.*?)})', re.DOTALL)
 PREFIX_HASH_LEN = 6
 
@@ -349,27 +356,25 @@ class AtomicService(BaseService):
         """
         Prepare the command and cleanup, and return them with the needed payloads.
         """
-        payloads = []
-        dep_construct = ""
-        if test.get('dependencies'):
-            for dependence in test['dependencies']:
-                try:
-                    test_exc = test.get('dependency_executor_name', executor)
-                    dep_construct = await self._prereq_formater(dependence.get('prereq_command') or '',
-                                                                dependence.get('get_prereq_command') or '',
-                                                                test_exc,
-                                                                executor,
-                                                                dep_construct)
-                except ExtractionError:
-                    self.log.debug(f'Skipping pre-req for "{test["name"]}"')
-        precmd = f"{dep_construct} \n {test['executor']['command']}" if dep_construct else test['executor']['command']
-        command, payloads_command = await self._prepare_cmd(test, platform, executor, precmd)
+        command, payloads = await self._prepare_cmd(test, platform, executor, test['executor']['command'])
+        prereq_name = test.get('dependency_executor_name') or test['executor']['name']
+        prereq_type = EXECUTORS.get(prereq_name, 'unknown')
+        prereq_shell = prereq_name if prereq_name in OWN_SHELL else prereq_type  # sh and bash are two shells
+        for dependence in reversed(test.get('dependencies') or []):  # each goes in front, so the first one runs first
+            prereq_test, payloads_test = await self._prepare_cmd(test, platform, prereq_type,
+                                                                 dependence.get('prereq_command') or '')
+            prereq, payloads_prereq = await self._prepare_cmd(test, platform, prereq_type,
+                                                              dependence.get('get_prereq_command') or '')
+            try:
+                command = await self._prereq_formater(prereq_test, prereq, prereq_shell, executor, command)
+                payloads.extend(payloads_test + payloads_prereq)
+            except ExtractionError:
+                self.log.debug(f'Skipping pre-req for "{test["name"]}"')
         cleanup, payloads_cleanup = await self._prepare_cmd(test, platform, executor,
                                                             test['executor'].get('cleanup_command') or '')
-        payloads.extend(payloads_command)
         payloads.extend(payloads_cleanup)
 
-        return command, cleanup, payloads
+        return command, cleanup, list(dict.fromkeys(payloads))
 
     async def _save_ability(self, entries, test):
         """
@@ -417,17 +422,19 @@ class AtomicService(BaseService):
 
     async def _prereq_formater(self, prereq_test, prereq, prereq_type, exec_type, ability_command):
         """
-        Format prereqs as a header test block for an ability
-        :param prereq_test: Test to see if the ability is required
-        :param prereq: Command to install prereq if required
-        :param prereq_type: Which executor this prereq should target (psh, sh, cmd)
+        Put a prereq in front of a command. The prereq is installed only if its test fails. The test and the installation
+        each run in a shell of their own, as in Atomic Red Team: an exit there does not end the command.
+        A failed installation is handled as a failed line of a command: cmd stops there, sh and psh go on.
+        :param prereq_test: Test to see if the prereq is there (exit code 0), as one line
+        :param prereq: Command to install prereq if required, as one line
+        :param prereq_type: Which shell this prereq should target (psh, sh, bash, cmd)
         :param exec_type: Which executor this ability should target (psh, sh, cmd)
         :param ability_command: Existing commands for this ability
         :return: Full formed, staged command
         """
-        output = ""
         prereq = prereq.rstrip()
-        if 'exit' not in prereq_test.lower() or prereq.startswith('echo "') or \
+        if not prereq or 'exit' not in prereq_test.lower() or \
+                (prereq.startswith('echo "') and not RE_ECHO_TO_FILE.match(prereq)) or \
                 (prereq.startswith('echo ') and ('Run' in prereq or 'Sorry,' in prereq)):
             if self.processing_debug:
                 self.log.debug(f'Action ({prereq}) cannot be automated automatically.')
@@ -436,48 +443,44 @@ class AtomicService(BaseService):
                 elif prereq.startswith('Write-Host'):
                     self.log.debug(f'Try to satisfy: {prereq.split("Write-Host ")[1]}')
             raise ExtractionError
-        if prereq_type == 'sh':
-            segments = prereq_test.split(';')
-            if 'exit 1' in segments[1]:
-                # check is "falsy"
-                output += f"{segments[0]}; then {prereq}; fi;"
-            else:
-                # check is "truthy"
-                output += f"{segments[0]}; then : ; else {prereq}; fi;"
-        elif prereq_type == 'psh':
-            if prereq_test.startswith('Try'):
-                temp = f"{prereq_test.replace('exit 1', prereq)}"
-                output += f"{temp.replace('exit 0', ' ; ')}"
-            else:
-                segments = prereq_test.split(')')
-                test_outcomes = segments[1].split('}')
-                if 'exit 1' in test_outcomes[0]:
-                    # check is "falsy"
-                    output += f"{segments[0]}) {{{prereq}}}"
-                else:
-                    # check is "truthy"
-                    output += f"{segments[0]}) {{ ; }} else {{{prereq}}}"
-        elif prereq_type == 'cmd':
-            segments = prereq_test.split('(')
-            test_outcomes = segments[1].split('ELSE')
-            if 'exit 1' in test_outcomes[0]:
-                # check is "falsy"
-                output += f"{segments[0]} ({prereq})"
-            else:
-                # check is "truthy"
-                output += f"{segments[0]} ( call ) ELSE ( {prereq} )"
-        else:
+        if prereq_type not in LINKS.get(exec_type, ()):
+            self.log.warning(f'Unable to deduce a way to link a {prereq_type} prereq and a {exec_type} ability. '
+                             f'Defaulting to just the ability - this may cause the produced ability to behave '
+                             f'unexpectedly.')
             return ability_command
-        if prereq_type == exec_type:
-            output += '\n' + ability_command
-        else:
-            if prereq_type == "cmd" and exec_type == "psh":
-                output += '\n' + ability_command
-            elif prereq_type == "psh" and exec_type == "cmd":
-                output = f'powershell -command "{output} \n {ability_command}"'
-            else:
-                self.log.warning(f'Unable to deduce a way to link a {prereq_type} prereq and a {exec_type} ability. '
-                                 f'Defaulting to just the ability - this may cause the produced ability to behave '
-                                 f'unexpectedly.')
-                output = ability_command
-        return output
+        prereq_test = self._in_own_shell(prereq_test, prereq_type, exec_type)
+        prereq = self._in_own_shell(prereq, prereq_type, exec_type)
+        if exec_type == 'cmd':
+            return f'({prereq_test} || {prereq}) && {ability_command}'
+        if exec_type == 'psh':
+            return f'{prereq_test}; if ($LASTEXITCODE -ne 0) {{ {prereq} }}; {ability_command}'
+        return f'{prereq_test} || {prereq}; {ability_command}'
+
+    @staticmethod
+    def _in_own_shell(script, script_type, caller_type):
+        """
+        Return the command that runs a script in a shell of its own.
+        :param script: What the shell has to run, as one line
+        :param script_type: Which shell the script targets (psh, sh, bash, cmd)
+        :param caller_type: Which executor runs the returned command (psh, sh, cmd)
+        """
+        if caller_type == 'sh':
+            return f'{OWN_SHELL[script_type]} {shlex.quote(script)}'
+        if script_type == 'psh':
+            # powershell.exe reads \" as a quote, and in front of a quote \\ as a backslash
+            script = re.sub(r'(\\*)"', r'\1\1\\"', script)
+            if script.endswith('\\'):
+                script += ' '
+        if caller_type == 'psh':
+            script = RE_PSH_SINGLE_QUOTE.sub(r'\1\1', script)
+            return f"{OWN_SHELL[script_type]} '{script}'"
+        # For cmd every quote starts or ends a quoted part, \" too. Outside of those parts its own characters need a ^.
+        line, quoted = '', True
+        for char in script:
+            if char == '"':
+                quoted = not quoted
+            elif char in CMD_SPECIAL and not quoted:
+                line += '^'
+            line += char
+        end = '"' if quoted else '^"'
+        return f'{OWN_SHELL[script_type]} "{line}{end}'

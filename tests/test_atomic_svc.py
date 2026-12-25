@@ -1,15 +1,19 @@
 import copy
 import glob
 import hashlib
+import itertools
 import json
 import os
 import re
+import shlex
+import shutil
+import subprocess
 import pytest
 import yaml
 from collections import defaultdict
 from unittest.mock import patch, MagicMock, AsyncMock, mock_open
 
-from app.atomic_svc import AtomicService, ExtractionError, PLATFORMS, EXECUTORS, RE_VARIABLE, PREFIX_HASH_LEN
+from app.atomic_svc import AtomicService, ExtractionError, PLATFORMS, EXECUTORS, LINKS, OWN_SHELL, RE_VARIABLE, PREFIX_HASH_LEN
 
 
 DUMMY_PAYLOAD_PATH = '/tmp/dummyatomicpayload'
@@ -269,12 +273,9 @@ class TestHandleMultilineCommands:
         assert AtomicService._handle_multiline_commands(commands, 'sh') == want
 
     def test_handle_multiline_command_no_extra_semicolon_after_fi(self):
-        """Regression test for issue #3097: whitespace-only lines between prereq block
-        (ending with 'fi;') and the ability command must not produce a stray '; ' separator,
-        which resulted in commands like 'fi;  ;  ip neighbour show'."""
-        # Simulate the precmd built by _prepare_executor:
-        # dep_construct ends with 'fi;', then '  \n  ' (two spaces) separates it from the
-        # ability command — matching the double-space pattern of the actual bug report.
+        """Regression test for issue #3097: whitespace-only lines between a block that ends
+        with 'fi;' and the next command must not produce a stray '; ' separator, which
+        resulted in commands like 'fi;  ;  ip neighbour show'."""
         commands = 'if [ -x "$(command -v ip)" ]; then : ; else apt-get install iproute2 -y; fi;\n  \n  ip neighbour show'
         result = AtomicService._handle_multiline_commands(commands, 'sh')
         assert not re.search(r';\s+;', result), \
@@ -496,34 +497,66 @@ class TestEveryAtomicTestOnDisk:
     """Checks what the import makes of every test in the Atomic Red Team repository of this Caldera."""
 
     AT_LEAST = 1614  # automated tests in the repository of August 2024; it only grows
+    AT_LEAST_WITH_PREREQS = 502  # those of them with a prereq that can be installed without a person
 
-    async def test_a_command_holds_every_input_of_its_test(self, atomic_svc, monkeypatch):
-        """An input is filled in with its default. One without a default stays open for Caldera, and nothing is cut off there."""
+    @pytest.fixture
+    def tests_on_disk(self, atomic_svc, monkeypatch):
+        """The name of the file and the content of each automated test."""
         repository = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'atomic-red-team')
         files = sorted(glob.glob(os.path.join(repository, 'atomics', 'T*', 'T*.yaml')))
         if not files:
             pytest.skip('Atomic Red Team was not downloaded')
         atomic_svc.repo_dir = repository
         monkeypatch.setattr(atomic_svc, '_handle_attachment', os.path.basename)
-        checked, wrong = 0, []
+        tests = []
         for file in files:
             with open(file, encoding='utf-8') as f:
-                tests = yaml.safe_load(f)['atomic_tests']
-            for test in (t for t in tests if t['executor']['name'] != 'manual'):
-                checked += 1
-                defaults = {name: value.get('default') for name, value in (test.get('input_arguments') or {}).items()}
-                for part in ('command', 'cleanup_command'):
-                    text = test['executor'].get(part) or ''
-                    for platform in test['supported_platforms']:
-                        ready, _ = await atomic_svc._prepare_cmd(test, PLATFORMS.get(platform, 'unknown'),
-                                                                 EXECUTORS.get(test['executor']['name'], 'unknown'), text)
-                        still_open = {name for _, name in RE_VARIABLE.findall(ready)}
-                        wrong += [(file, test['name'], part, name) for name in still_open if defaults.get(name) is not None]
-                        without_default = {name for _, name in RE_VARIABLE.findall(text) if defaults.get(name) is None}
-                        wrong += [(file, test['name'], part, name) for name in without_default - still_open]
-                        if 'None' in ready and 'None' not in text + ''.join(map(str, filter(None, defaults.values()))):
-                            wrong.append((file, test['name'], part, 'None'))
-        assert checked >= self.AT_LEAST
+                tests += [(file, t) for t in yaml.safe_load(f)['atomic_tests'] if t['executor']['name'] != 'manual']
+        assert len(tests) >= self.AT_LEAST
+        return tests
+
+    async def test_a_command_holds_every_input_of_its_test(self, atomic_svc, tests_on_disk):
+        """An input is filled in with its default. One without a default stays open for Caldera, and nothing is cut off there."""
+        wrong = []
+        for file, test in tests_on_disk:
+            defaults = {name: value.get('default') for name, value in (test.get('input_arguments') or {}).items()}
+            for part in ('command', 'cleanup_command'):
+                text = test['executor'].get(part) or ''
+                for platform in test['supported_platforms']:
+                    ready, _ = await atomic_svc._prepare_cmd(test, PLATFORMS.get(platform, 'unknown'),
+                                                             EXECUTORS.get(test['executor']['name'], 'unknown'), text)
+                    still_open = {name for _, name in RE_VARIABLE.findall(ready)}
+                    wrong += [(file, test['name'], part, name) for name in still_open if defaults.get(name) is not None]
+                    without_default = {name for _, name in RE_VARIABLE.findall(text) if defaults.get(name) is None}
+                    wrong += [(file, test['name'], part, name) for name in without_default - still_open]
+                    if 'None' in ready and 'None' not in text + ''.join(map(str, filter(None, defaults.values()))):
+                        wrong.append((file, test['name'], part, 'None'))
+        assert wrong == []
+
+    async def test_a_command_starts_with_the_prereqs_of_its_test(self, atomic_svc, tests_on_disk):
+        """Every test can be imported. Its shells get the text of each prereq whole and in the order of the file, then its command runs."""
+        with_prereqs, wrong = 0, []
+        for file, test in tests_on_disk:
+            test = copy.deepcopy(test)
+            test['executor']['command'] = 'the_command'
+            executor = EXECUTORS[test['executor']['name']]
+            prereq_name = test.get('dependency_executor_name') or test['executor']['name']
+            shell = prereq_name if prereq_name in OWN_SHELL else EXECUTORS[prereq_name]
+            for platform in {PLATFORMS.get(name, 'unknown') for name in test['supported_platforms']}:
+                command, _, _ = await atomic_svc._prepare_executor(test, platform, executor)
+                texts = []
+                for dependence in test.get('dependencies') or []:
+                    check, install = [(await atomic_svc._prepare_cmd(test, platform, EXECUTORS[prereq_name], dependence.get(part) or ''))[0]
+                                      for part in ('prereq_command', 'get_prereq_command')]
+                    try:
+                        await atomic_svc._prereq_formater(check, install, shell, executor, '')
+                        texts += [(shell, check.rstrip()), (shell, install.rstrip())]
+                    except ExtractionError:  # only a person can do it
+                        continue
+                if shells_of(command, executor) != (FORM[executor](len(texts) // 2), texts):
+                    wrong.append((file, test['name'], platform))
+            with_prereqs += command != 'the_command'
+        assert with_prereqs >= self.AT_LEAST_WITH_PREREQS
         assert wrong == []
 
 
@@ -917,73 +950,153 @@ class TestPopulateDataDirectory:
 # prereq_formater
 # ============================================================================
 
+# Where the shells of n prereqs stand in a command. After a failed installation cmd stops, the others go on: as for the lines of a command.
+FORM = dict(
+    cmd=lambda n: ''.join(f'({2 * i} || {2 * i + 1}) && ' for i in range(n)) + 'the_command',
+    psh=lambda n: ''.join(f'{2 * i}; if ($LASTEXITCODE -ne 0) {{ {2 * i + 1} }}; ' for i in range(n)) + 'the_command',
+    sh=lambda n: ''.join(f'{2 * i} || {2 * i + 1}; ' for i in range(n)) + 'the_command')
+
+
+def shells_of(command, executor):
+    """Read a command as its executor does -> the command with a number for each shell that it starts, and the name and the text of
+    each of these shells."""
+    shells = []
+
+    def number(line):
+        name = next((name for name, start in OWN_SHELL.items() if line.startswith(start + ' ')), None)
+        if not name:
+            return line
+        text = line[len(OWN_SHELL[name]) + 1:]
+        if executor == 'sh':
+            text, = shlex.split(text)
+        elif name == 'cmd':
+            text = text[1:-1] if text.startswith('"') else text  # as "cmd /?" says
+        else:
+            text, = windows_arguments(text)
+        shells.append((name, text.rstrip()))
+        return str(len(shells) - 1)
+
+    if executor == 'cmd':
+        form = ''.join(number(part.strip()).join(re.match(r'(\s*).*?(\s*)$', part, re.DOTALL).groups()) for part in split_by_cmd(command))
+    elif executor == 'psh':
+        quote = '[\'\u2018\u2019\u201a\u201b]'
+        starts = '|'.join(re.escape(start) for start in OWN_SHELL.values())
+        form = re.sub(f'({starts}) {quote}((?:{quote}{{2}}|(?!{quote}).)*){quote}',
+                      lambda m: number(f'{m[1]} {quoted_by_powershell(re.sub(f"({quote}){quote}", lambda q: q[1], m[2]))}'), command)
+    else:
+        starts = '|'.join(re.escape(start) for start in OWN_SHELL.values())
+        form = re.sub(f'({starts}) ' + r"""((?:'[^']*'|"[^"]*"|[^\s;|&'"])+)""", lambda m: number(m[0]), command)
+    return form, shells
+
+
+def split_by_cmd(line):
+    """The commands in a line of cmd, and the signs between them. Every quote starts or ends a quoted part; outside of those a ^ takes
+    the meaning from the next sign."""
+    parts, quoted, signs = [''], False, iter(line)
+    for sign in signs:
+        quoted ^= sign == '"'
+        if sign == '^' and not quoted:
+            parts[-1] += next(signs, '')
+        elif sign in '&|<>()' and not quoted:
+            parts += [sign, '']
+        else:
+            parts[-1] += sign
+    return parts
+
+
+def quoted_by_powershell(argument):
+    """What Windows PowerShell writes for an argument of a program: quotes around it if it has a space outside of quotes, nothing else."""
+    outside = re.sub(r'(?<!\\)".*?((?<!\\)"|$)', '', argument)
+    return f'"{argument}"' if re.search(r'\s', outside) else argument
+
+
+def windows_arguments(line):
+    """The arguments that a Windows program reads from its command line (the rules of CommandLineToArgvW)."""
+    arguments, argument, quoted = [], '', False
+    for slashes, sign in re.findall(r'(\\*)([^\\]|$)', line, re.DOTALL):
+        if sign == '"':
+            argument += '\\' * (len(slashes) // 2) + '"' * (len(slashes) % 2)
+            quoted ^= not len(slashes) % 2
+        elif quoted or not (sign == '' or sign.isspace()):
+            argument += slashes + sign
+        else:
+            arguments, argument = arguments + [argument + slashes], ''
+    return [argument for argument in arguments if argument]
+
+
 class TestPrereqFormater:
-    @pytest.mark.asyncio
-    async def test_sh_falsy_prereq(self, atomic_svc):
-        result = await atomic_svc._prereq_formater(
-            prereq_test='if test -f /file; exit 1',
-            prereq='wget http://example.com/file',
-            prereq_type='sh',
-            exec_type='sh',
-            ability_command='echo done'
-        )
-        assert 'wget' in result
-        assert 'echo done' in result
+    LINKED = [(executor, shell) for executor, shells in LINKS.items() for shell in shells]
+    CHECK, INSTALL = 'exit 1', 'install_it'
 
-    @pytest.mark.asyncio
-    async def test_sh_truthy_prereq(self, atomic_svc):
-        result = await atomic_svc._prereq_formater(
-            prereq_test='if test -f /file; exit 0',
-            prereq='wget http://example.com/file',
-            prereq_type='sh',
-            exec_type='sh',
-            ability_command='echo done'
-        )
-        assert 'else' in result
+    @pytest.mark.parametrize('executor, shell', LINKED)
+    async def test_a_prereq_is_installed_only_if_its_check_fails(self, atomic_svc, executor, shell):
+        """The check and the installation run in shells of their own, before the command."""
+        command = await atomic_svc._prereq_formater(self.CHECK, self.INSTALL, shell, executor, 'the_command')
+        assert shells_of(command, executor) == (FORM[executor](1), [(shell, self.CHECK), (shell, self.INSTALL)])
 
-    @pytest.mark.asyncio
-    async def test_psh_try_prereq(self, atomic_svc):
-        result = await atomic_svc._prereq_formater(
-            prereq_test='Try { Get-Item file } Catch { exit 1 }',
-            prereq='Install-Module thing',
-            prereq_type='psh',
-            exec_type='psh',
-            ability_command='Use-Module thing'
-        )
-        assert 'Install-Module' in result
+    @pytest.mark.parametrize('executor, shell', LINKED)
+    @pytest.mark.parametrize('text', [
+        'say "two words"', 'say "C:\\a dir\\"', '"C:\\a dir\\a.exe" "b c"', 'say C:\\dir\\', 'say \\\\server\\"a share"', 'say "odd', 'odd" & say "x',
+        'a & b && c | d || e', '(a) > b 2>&1 < c ^ d', '"a & b" & (c "d | e")', "say 'one' \u2019two\u2019 it's", 'say `"tick`" $HOME $(x) \\"y\\"',
+        'say !x! #{open} # {}', 'oneword'
+    ])
+    async def test_a_shell_gets_its_text_whole(self, atomic_svc, executor, shell, text):
+        """Quotes, backslashes and signs of the text mean the same as in a file of that shell."""
+        check, install = f'exit 1 {text}', f'{text} install'
+        command = await atomic_svc._prereq_formater(check, install, shell, executor, 'the_command')
+        assert shells_of(command, executor) == (FORM[executor](1), [(shell, check), (shell, install)])
 
-    @pytest.mark.asyncio
-    async def test_psh_falsy_prereq(self, atomic_svc):
-        result = await atomic_svc._prereq_formater(
-            prereq_test='if (Test-Path file) { exit 1 }',
-            prereq='Download-File file',
-            prereq_type='psh',
-            exec_type='psh',
-            ability_command='Use-File file'
-        )
-        assert 'Download-File' in result
+    async def test_each_pair_of_executors_has_its_prereq_or_a_warning(self, atomic_svc, caplog):
+        """A test can name any executor for its command, and any other or none for its prereqs."""
+        with_prereq, silent = [], []
+        for name, prereq_name in itertools.product(EXECUTORS, (None, *EXECUTORS)):
+            test = dict(name='test', dependency_executor_name=prereq_name, executor=dict(name=name, command='the_command'),
+                        dependencies=[dict(prereq_command=self.CHECK, get_prereq_command=self.INSTALL)])
+            caplog.clear()
+            command, _, _ = await atomic_svc._prepare_executor(test, 'unknown', EXECUTORS[name])
+            assert command.endswith('the_command')
+            if self.INSTALL in command:
+                with_prereq.append((name, prereq_name))
+            elif not caplog.records:
+                silent.append((name, prereq_name))
+        assert len(with_prereq) >= 12
+        assert silent == []
 
-    @pytest.mark.asyncio
-    async def test_cmd_falsy_prereq(self, atomic_svc):
-        result = await atomic_svc._prereq_formater(
-            prereq_test='IF EXIST file (exit 1) ELSE (exit 0)',
-            prereq='curl http://example.com/file',
-            prereq_type='cmd',
-            exec_type='cmd',
-            ability_command='run_file'
-        )
-        assert 'curl' in result
+    @pytest.mark.parametrize('name', [name for name, executor in EXECUTORS.items() if executor == 'sh'])
+    async def test_prereqs_and_command_run_in_sh(self, atomic_svc, tmp_path, name):
+        """Missing prereqs are installed in their order and in the shell that the test names. Whatever one of them does, the next one
+        and the command run, and in the folder of the agent."""
+        if not shutil.which(name):
+            pytest.skip(f'{name} is not installed')
+        installs = ['cd /\necho "it\'s $0"\nexit 3', 'echo not needed', 'no_such_program_here', 'echo last']
+        checks = ['cd /\nexit 1', 'if [ -d . ]; then exit 0; else exit 1; fi;', 'exit 1', 'test -f missing || exit 1']
+        test = dict(name='test', executor=dict(name='sh', command='pwd\necho done'), dependency_executor_name=name,
+                    dependencies=[dict(prereq_command=c, get_prereq_command=i) for c, i in zip(checks, installs)])
+        command, _, _ = await atomic_svc._prepare_executor(test, 'linux', 'sh')
+        ran = subprocess.run(['sh', '-c', command], cwd=tmp_path, capture_output=True, text=True)
+        assert (ran.stdout.splitlines(), ran.returncode) == ([f"it's {name}", 'last', os.path.realpath(tmp_path), 'done'], 0)
 
-    @pytest.mark.asyncio
-    async def test_cmd_truthy_prereq(self, atomic_svc):
-        result = await atomic_svc._prereq_formater(
-            prereq_test='IF EXIST file (exit 0) ELSE (exit 1)',
-            prereq='curl http://example.com/file',
-            prereq_type='cmd',
-            exec_type='cmd',
-            ability_command='run_file'
-        )
-        assert 'call' in result  # truthy uses 'call'
+    async def test_a_command_has_the_payloads_of_its_prereqs(self, atomic_svc, tmp_path, monkeypatch):
+        """A file of the repository is a payload wherever a test names it, and it is listed once."""
+        atomic_svc.repo_dir = str(tmp_path)
+        monkeypatch.setattr(atomic_svc, '_handle_attachment', os.path.basename)
+        (tmp_path / 'atomics' / 'T1').mkdir(parents=True)
+        for file in 'abcd':
+            (tmp_path / 'atomics' / 'T1' / file).touch()
+        test = dict(name='test', executor=dict(name='sh', command='cat $PathToAtomicsFolder/T1/a', cleanup_command='rm $PathToAtomicsFolder/T1/d'),
+                    dependencies=[dict(prereq_command='test -f $PathToAtomicsFolder/T1/b || exit 1', get_prereq_command='cp $PathToAtomicsFolder/T1/b x'),
+                                  dict(prereq_command='test -f $PathToAtomicsFolder/T1/c || exit 1', get_prereq_command='echo "only a person can"')])
+        command, cleanup, payloads = await atomic_svc._prepare_executor(test, 'linux', 'sh')
+        assert 'PathToAtomicsFolder' not in command + cleanup
+        assert sorted(payloads) == ['a', 'b', 'd']
+
+    async def test_a_file_written_with_echo_is_no_message(self, atomic_svc):
+        """An installation that only prints a text is left out, one that writes the text into a file is not."""
+        assert 'x.txt' in await atomic_svc._prereq_formater(self.CHECK, 'echo "a text" > x.txt', 'psh', 'cmd', 'the_command')
+        with pytest.raises(ExtractionError):
+            await atomic_svc._prereq_formater(self.CHECK, 'echo "please write a > b"', 'psh', 'cmd', 'the_command')
+        with pytest.raises(ExtractionError):
+            await atomic_svc._prereq_formater(self.CHECK, '', 'psh', 'cmd', 'the_command')
 
     @pytest.mark.asyncio
     async def test_raises_on_echo_prereq(self, atomic_svc):
@@ -1017,25 +1130,3 @@ class TestPrereqFormater:
             ability_command='my_command'
         )
         assert result == 'my_command'
-
-    @pytest.mark.asyncio
-    async def test_cross_type_cmd_psh(self, atomic_svc):
-        result = await atomic_svc._prereq_formater(
-            prereq_test='IF EXIST file (exit 1) ELSE (exit 0)',
-            prereq='curl file',
-            prereq_type='cmd',
-            exec_type='psh',
-            ability_command='Use-File'
-        )
-        assert 'Use-File' in result
-
-    @pytest.mark.asyncio
-    async def test_cross_type_psh_cmd(self, atomic_svc):
-        result = await atomic_svc._prereq_formater(
-            prereq_test='if (Test-Path file) { exit 1 }',
-            prereq='Download file',
-            prereq_type='psh',
-            exec_type='cmd',
-            ability_command='run_file'
-        )
-        assert 'powershell -command' in result
