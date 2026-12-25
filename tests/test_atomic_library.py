@@ -35,7 +35,7 @@ def entry(tests, technique='T1234'):
 
 def make_test(name, command, shell='sh', platform='linux', inputs=None, **parts):
     executor = dict(name=shell, command=command, cleanup_command=parts.pop('cleanup', ''))
-    return dict(name=name, auto_generated_guid=name, description='What it does', supported_platforms=[platform], executor=executor,
+    return dict(name=name, auto_generated_guid=name, description='What it does', supported_platforms=platform.split(), executor=executor,
                 input_arguments={key: value if isinstance(value, dict) else dict(description=f'The {key}', default=value)
                                  for key, value in (inputs or {}).items()}, **parts)
 
@@ -131,6 +131,8 @@ def problems_of(ability):
             wrong.append('a folder that is on no target')
         if re.search(r'AtomicRedTeam[\\/]+(?:atomics|ExternalPayloads)', re.sub(r'''https?://[^\s"']+''', '', whole), re.IGNORECASE):
             wrong.append('a folder where nobody installed the library')
+        if re.search(r'(?<![\w.])/tmp/caldera-|caldera-#{paw}/' if platform == 'windows' else r'[:$][\\/]+caldera-|caldera-#{paw}\\', whole):
+            wrong.append('a folder for another kind of computer')
         copied = re.findall(r'(?:copy /y|Copy-Item -Force -LiteralPath|cp) ["\']?([0-9a-f]{6}_[^"\']+?)["\']? (?:-Destination )?["\']?(?:C:|/tmp)', command)
         if sorted(payloads) != sorted(set(copied)):
             wrong.append('a payload that is not put in its place')
@@ -149,6 +151,8 @@ def problems_of(ability):
             wrong.append('a value that is only an example')
         if executor == 'cmd' and len(command) > 8191:
             wrong.append('a command that cmd does not take')
+        if re.search(r'#{(?!paw}).*]}', whole):
+            wrong.append('a variable that core reads as a limit')
         folders = set(FOLDER.findall(whole))
         if folders and not FOLDER.search(cleanup):
             wrong.append('a folder that stays on the target')
@@ -205,18 +209,41 @@ class TestLibraryPaths:
         (_, _, command, _, payloads), = parts_of(ability)
         assert command.endswith('; ' + expected.format(f'C:\\caldera-#{{paw}}\\{ability["id"][:8]}')) and [name[7:] for name in payloads] == ['Tool.exe']
 
+    async def test_a_folder_in_a_list_of_powershell(self, convert):
+        ability, = await convert(make_test('a', "cat ([IO.Path]::Combine($env:PathToAtomicsFolder, 'x'))", 'powershell', 'windows'))
+        assert next(parts_of(ability))[2].endswith("Combine('C:\\caldera-#{paw}\\%s', 'x'))" % ability['id'][:8])
+
     @pytest.mark.parametrize('text, warned', [
-        ('type "%X%\\T1234\\bin\\Tool.exe"', True), ('type "https://a.b/atomics/T1234/bin/Tool.exe"', False), ('type "%X%\\T1234\\bin\\new.exe"', False),
+        ('type "%X%\\T1234\\bin\\Tool.exe"', True), ('type "%X%\\t1234\\BIN\\tool.exe"', True),
+        ('Join-Path $env:PathToAtomicsFolder T1234 bin Tool.exe', True), ("[IO.Path]::Combine($env:PathToAtomicsFolder,'T1234','bin','Tool.exe')", True),
+        ('type T1234 Tool.exe', False), ('type PathToAtomicsFolder\\T1234\\new & type Tool.exe', False),
+        ('type "https://a.b/atomics/T1234/bin/Tool.exe"', False), ('type "%X%\\T1234\\bin\\new.exe"', False),
         ('type "PathToAtomicsFolder\\..\\ExternalPayloads\\T1234\\bin\\Tool.exe"', False), ('type "PathToAtomicsFolder\\T1234\\bin\\Tool.exe"', False)
     ])
     async def test_a_file_that_is_named_in_an_unknown_way_gets_a_warning(self, convert, caplog, text, warned):
         await convert(make_test('the_test', text, 'command_prompt', 'windows'))
         assert [('the_test' in record.message, 'T1234/bin/Tool.exe' in record.message) for record in caplog.records] == [(True, True)] * warned
 
+    async def test_a_file_with_an_odd_name_is_sent_or_gets_a_warning(self, convert, library, caplog):
+        """No name of a file gets lost without a word."""
+        names = [f'x{sign}y.txt' for sign in ' !#$%&\'()+,;=@[]^`{}~'] + ['.hidden', 'gr\u00f6\u00dfe.txt', 'no_ending', '-x', 'x.txt.bak']
+        for name in names:
+            (library / 'atomics' / 'T1234' / 'bin' / name).write_text(name)
+            for quote in {'"', "'"} - set(name):
+                caplog.clear()
+                ability, = await convert(make_test('the_test', f'cat {quote}PathToAtomicsFolder/T1234/bin/{name}{quote}'))
+                sent = {payload[7:] for *_, payloads in parts_of(ability) for payload in payloads}
+                assert name in sent or f'T1234/bin/{name} ' in caplog.text, (name, quote)
+            (library / 'atomics' / 'T1234' / 'bin' / name).unlink()
+
     async def test_a_folder_is_left_with_dots(self, convert):
         ability, = await convert(make_test('a', 'cat PathToAtomicsFolder/T1234/new/../../../ExternalPayloads/x'))
         command = next(parts_of(ability))[2]
         assert re.match(r"mkdir -p '/tmp/caldera-#{paw}/ExternalPayloads' '/tmp/caldera-#{paw}/\w{8}/T1234/new'; cat", command) and problems_of(ability) == []
+
+    async def test_the_external_payloads_behind_dots_in_other_capitals(self, convert):
+        ability, = await convert(make_test('a', 'type PathToAtomicsFolder\\T1234\\new\\..\\..\\..\\externalpayloads\\x', 'command_prompt', 'windows'))
+        assert '(if not exist "C:\\caldera-#{paw}\\ExternalPayloads" mkdir' in next(parts_of(ability))[2]
 
     async def test_a_link_is_followed_only_inside_of_the_library(self, atomic_svc, convert, tmp_path, library, caplog):
         folder = library / 'atomics' / 'T1234' / 'links'
@@ -256,14 +283,14 @@ class TestLibraryPaths:
             """mkdir -p '/tmp/caldera-#{paw}/ID/T1234/odd'; cp 'HASH_it'"'"'s.txt' '/tmp/caldera-#{paw}/ID/T1234/odd/it'"'"'s.txt'; """,
             """rm -rf '/tmp/caldera-#{paw}/ID'""", ': %s; ', '; ')}
 
-    @pytest.mark.parametrize('shell, platform', ADDED)
+    @pytest.mark.parametrize('shell, platform', [*ADDED, ('sh', 'macos'), ('powershell', 'macos')])
     async def test_what_the_plugin_adds_to_a_test(self, convert, library, shell, platform):
         """The exact texts, because a small change can turn a command into a comment, or run a value as a command."""
         (library / 'atomics' / 'T1234' / 'odd').mkdir()
         (library / 'atomics' / 'T1234' / 'odd' / "it's.txt").write_text('x')
         ability, = await convert(make_test('a', 'use it', shell, platform, inputs=dict(host='victim-host'), cleanup='undo #{host} PathToAtomicsFolder/T1234/odd'))
         (_, _, command, cleanup, (payload,)), = parts_of(ability)
-        start, end, mention, between = (text.replace('ID', ability['id'][:8]).replace('HASH', payload[:6]) for text in self.ADDED[shell, platform])
+        start, end, mention, between = (text.replace('ID', ability['id'][:8]).replace('HASH', payload[:6]) for text in self.ADDED[shell, platform.replace('macos', 'linux')])
         assert command == mention % '#{atomic.T1234.host}' + start + 'use it'
         assert cleanup.endswith(f'T1234/odd{between}{end}')
 
@@ -322,7 +349,10 @@ class TestLibraryPaths:
     async def test_a_test_with_too_many_files_is_left_out(self, atomic_svc, tmp_path, library, caplog):
         for number in range(MAX_FILES - 2):  # there are three more
             (library / 'atomics' / 'T1234' / 'src' / str(number)).touch()
-        tests = [make_test('the_test', 'ls PathToAtomicsFolder/T1234/src'), make_test('another', 'ls PathToAtomicsFolder/T1234/bin')]
+        (library / 'atomics' / 'T1234' / 'full').mkdir()
+        for number in range(MAX_FILES):
+            (library / 'atomics' / 'T1234' / 'full' / str(number)).touch()
+        tests = [make_test('the_test', 'ls PathToAtomicsFolder/T1234/src'), make_test('another', 'ls PathToAtomicsFolder/T1234/full')]
         (library / 'atomics' / 'T1234' / 'T1234.yaml').write_text(yaml.dump(entry(tests)))
         abilities, _ = await TestWholeLibrary.look_at(atomic_svc, tmp_path, library)
         assert [ability['name'] for ability in abilities] == ['another']
@@ -388,20 +418,26 @@ class TestMadeUpInputs:
         ('file', 'change_me'), ('disk', 'myDiskName'), ('blob', 'blob_example'), ('mailbox', 'o365_email_test'), ('domain', 'fabrikam'), ('tenant', 'contosocloud'),
         ('mail', 'user@domain.com'), ('mail', 'someone@mydomain.com'), ('mail', 'someone@here.example'), ('ip', '192.0.2.5'),
         ('url', 'http://198.51.100.7/x'), ('ip', '203.0.113.9'), ('host', 'victim-host:8080'), ('share', '\\\\computer\\share'), ('site', 'www.example.org'),
-        ('host', 'server1.local')
+        ('host', 'server1.local'), ('host', 'server1.lan'), ('host', 'server1.corp'), ('host', 'server1.internal'), ('ip', '10.20.30.40'),
+        ('ip', '172.16.0.5'), ('ip', '172.31.9.9'), ('ip', '192.168.7.7'), ('mail', 'someone@here.test'), ('url', 'http://here.invalid/x'),
+        ('file', '~/path/to/x'), ('file', 'C:\\\\path\\\\to\\\\x'), ('object', dict(description='The user account to change', default='first.family'))
     ])
     async def test_an_example_is_a_variable(self, convert, name, value):
         ability, = await convert(make_test('a', f'use #{{{name}}}', inputs={name: value}, cleanup=f'undo #{{{name}}}'))
         (_, _, command, cleanup, _), = parts_of(ability)
         assert (command, cleanup) == (f'use #{{atomic.T1234.{name}}}', f'undo #{{atomic.T1234.{name}}}')
-        assert problems_of(ability) == [] and (value is None or value in ability['description'])
+        assert problems_of(ability) == []
+        example = value['default'] if isinstance(value, dict) else value
+        assert re.match(r'What it does\n\nNeeds a value for:\n- atomic', ability['description']) and (example is None or example in ability['description'])
 
     @pytest.mark.parametrize('name, value', [
         ('file', '/tmp/file.txt'), ('file', '%TEMP%\\file.txt'), ('user', '$env:USERNAME'), ('host', 'localhost'), ('host', '127.0.0.1'), ('ip', '8.8.8.8'),
         ('key', 'HKCU:\\Software\\Test'), ('user_name', 'art-user'), ('password', 'P@ssw0rd1'), ('url', 'https://example.com/'), ('remote_url', 'https://github.com/a/b'),
         ('file', '/tmp/victim.test'), ('path', '/etc/passwd'), ('template', '/tmp/art.XXXXXXXX'), ('port', 8080), ('empty', ''), ('note', 'READ_YOUR_FILES.txt'),
         ('source', 'PathToAtomicsFolder/T1234/src/a.sh'), ('target', 'lsass'), ('host', 'localhost:8080'), ('share', '\\\\localhost\\C$'), ('note', 'YOUR_FILES.txt'),
-        ('ntlm', '0123456789abcdef0123456789ABCDEF'), ('image', 'node:18'), ('page', '<html>text</html>'), ('note_body', 'Your files are safe'), ('path', '/opt/path/tool')
+        ('ntlm', '0123456789abcdef0123456789ABCDEF'), ('image', 'node:18'), ('page', '<html>text</html>'), ('note_body', 'Your files are safe'), ('path', '/opt/path/tool'),
+        ('ip', '172.32.0.1'), ('ip', '11.0.0.1'), ('object', 'first.family'), ('file', dict(description='List of user accounts', default='users.txt')),
+        ('object', dict(description='The user account to create', default='first.family'))
     ])
     async def test_a_value_that_works_stays(self, convert, name, value):
         ability, = await convert(make_test('a', f'use #{{{name}}}', inputs={name: value}))
@@ -431,8 +467,9 @@ class TestMadeUpInputs:
             user='DOMAIN\\user', password=dict(description='The password that the user will be reset to', default='P@ssw0rd1'))))
         assert next(parts_of(ability))[2] == 'reset #{atomic.T1234.user} P@ssw0rd1'
 
-    async def test_an_input_that_is_not_needed_is_left_empty(self, convert):
-        ability, = await convert(make_test('a', 'tool #{args} -v', inputs=dict(args=dict(description='Optional arguments', default=None))))
+    @pytest.mark.parametrize('text', ['Optional arguments', 'Additional arguments', 'Allows defining arguments', 'Arguments that might be required'])
+    async def test_an_input_that_is_not_needed_is_left_empty(self, convert, text):
+        ability, = await convert(make_test('a', 'tool #{args} -v', inputs=dict(args=dict(description=text, default=None))))
         assert [command for _, _, command, _, _ in parts_of(ability)] == ['tool  -v']
 
     async def test_what_belongs_to_a_made_up_account_goes_with_it(self, convert):
@@ -449,6 +486,10 @@ class TestMadeUpInputs:
         ability, = await convert(make_test('a', 'use #{mail} #{file} #{name}@#{project-id}', inputs=dict(inputs, name='art-account')))
         assert [command for _, _, command, _, _ in parts_of(ability)] == [
             'use art-account@#{atomic.T1234.project-id}.iam.cloud /tmp/some-project-1 art-account@#{atomic.T1234.project-id}']
+
+    async def test_an_example_in_a_web_address_is_replaced_there(self, convert):
+        ability, = await convert(make_test('a', 'use #{url} #{file} #{host}', inputs=dict(url='http://victim-host/x', file='/tmp/victim-host/x', host='victim-host')))
+        assert next(parts_of(ability))[2] == 'use http://#{atomic.T1234.host}/x /tmp/victim-host/x #{atomic.T1234.host}'
 
     async def test_an_input_with_the_same_word_as_an_example_stays(self, convert):
         """The passphrase of a local file is not the user on another computer, also if the library calls both the same."""
@@ -470,7 +511,8 @@ class TestMadeUpInputs:
                  make_test('three', 'use #{path_to_x} /path/to/x', inputs={'path_to_x': '/path/to/y'})]
         abilities = await convert(*tests)
         one, two, three = ([name for _, name in RE_VARIABLE.findall(next(parts_of(ability))[2])] for ability in abilities)
-        assert len(set(one)) == 3 and len(set(two)) == 4 and three == [two[1], two[0]] and [problems_of(ability) for ability in abilities] == [[]] * 3
+        assert len(set(one)) == 3 and len(set(two)) == 4 and three == [two[1], two[0]] and two[1] == 'atomic.T1234.path_to_x'
+        assert [problems_of(ability) for ability in abilities] == [[]] * 3
 
     async def test_only_used_variables_are_explained(self, convert):
         ability, = await convert(make_test('a', 'use #{user}', inputs=dict(user='DOMAIN\\user', file='/path/to/x')))
@@ -483,7 +525,9 @@ class TestMadeUpInputs:
     @pytest.mark.parametrize('command, expected', [
         ('ls /path/top /path/tools/x', 'ls /path/top /path/tools/x'), ('ls "C:\\path\\to\\my file.txt"', 'ls "#{atomic.T1234.C_path_to_my_file.txt}"'),
         ("ls '/path/to/my dir/a b.txt' x", "ls '#{atomic.T1234.path_to_my_dir_a_b.txt}' x"), ('sh -c "/path/to/x -o y.txt"', 'sh -c "#{atomic.T1234.path_to_x} -o y.txt"'),
-        ('ls /path/to', 'ls #{atomic.T1234.path_to}'), ('ls /your/path/here', 'ls #{atomic.T1234.your_path_here}'), ('ls /home/me/path/to/x', 'ls /home/me/path/to/x')
+        ('ls /path/to', 'ls #{atomic.T1234.path_to}'), ('ls /your/path/here', 'ls #{atomic.T1234.your_path_here}'), ('ls /home/me/path/to/x', 'ls /home/me/path/to/x'),
+        ('ls ~/path/to/x', 'ls #{atomic.T1234.path_to_x}'), ('ls "$HOME/path/to/x"', 'ls "#{atomic.T1234.HOME_path_to_x}"'), ('ls http://h/path/to/x', 'ls http://h/path/to/x'),
+        ('ls "C:\\\\path\\\\to\\\\x"', 'ls "#{atomic.T1234.C_path_to_x}"'), ('ls C:\\\\path\\\\to\\\\x', 'ls #{atomic.T1234.C_path_to_x}')
     ])
     async def test_where_an_example_in_a_command_ends(self, convert, command, expected):
         ability, = await convert(make_test('a', command))
@@ -512,8 +556,18 @@ class TestMadeUpInputs:
     @pytest.mark.parametrize('shell', ['sh', 'powershell', 'command_prompt'])
     async def test_a_variable_of_the_cleanup_gets_its_value(self, convert, shell):
         """Core gives a cleanup only the values that the command had."""
-        ability, = await convert(make_test('a', 'use it', shell, 'windows', inputs=dict(host='victim-host'), cleanup='undo #{host}'))
+        ability, = await convert(make_test('a', 'use it', shell, 'windows', inputs=dict(host='victim-host', user='DOMAIN\\user'), cleanup='undo #{host} #{user}'))
         assert problems_of(ability) == [] and next(parts_of(ability))[2].endswith('use it')
+
+    @pytest.mark.parametrize('parts', [dict(command='use #{x}; ls | % {$_.a[0]}'), dict(command='ls', cleanup='rm #{x} ${a[0]}')])
+    async def test_a_test_that_would_stop_the_planning_is_left_out(self, atomic_svc, tmp_path, library, caplog, parts):
+        """Core takes a variable and a later ]} for a limit, and an error there ends the planning of every ability of the operation."""
+        tests = [make_test('the_test', inputs=dict(x='/path/to/x'), **parts), make_test('no variable', 'ls | % {$_.a[0]}'),
+                 make_test('in front', 'ls ${a[0]} #{x}', inputs=dict(x='/path/to/x')), make_test('own', 'ls PathToAtomicsFolder/T1234/src ${a[0]}')]
+        (library / 'atomics' / 'T1234' / 'T1234.yaml').write_text(yaml.dump(entry(tests)))
+        abilities, problems = await TestWholeLibrary.look_at(atomic_svc, tmp_path, library)
+        assert {ability['name'] for ability in abilities} == {'no variable', 'in front', 'own'} and problems == set()
+        assert ['"the_test"' in record.message and ']}' in record.message for record in caplog.records if 'Leaving out' in record.message] == [True]
 
     async def test_the_id_of_an_ability_is_that_of_its_test(self, convert):
         ability, = await convert(make_test('a', 'use #{user}', inputs=dict(user='DOMAIN\\user')))
@@ -523,6 +577,7 @@ class TestMadeUpInputs:
 class TestWholeLibrary:
     """Looks at every ability of a library for the kinds of problems, not at single tests."""
 
+    PLATFORMS = dict(command_prompt='windows', powershell='windows linux macos', sh='linux macos', bash='linux macos')
     AT_LEAST = 1614  # automated tests in the library of August 2024, which many servers still have. Today's has 1934
 
     @staticmethod
@@ -544,11 +599,12 @@ class TestWholeLibrary:
         for shell, part, value, quote in itertools.product(EXECUTORS, range(4), values, ['', '"', "'"]):
             text = ['say a', 'say exit 1', 'say b', 'say c']
             text[part] += f' {quote}#{{server}}{quote}'
-            tests.append(make_test(f'test {len(tests)}', text[0], shell, 'linux' if EXECUTORS[shell] == 'sh' else 'windows', inputs=dict(server=value),
+            tests.append(make_test(f'test {len(tests)}', text[0], shell, self.PLATFORMS[shell], inputs=dict(server=value),
                                    cleanup=text[3], dependencies=[prereq(text[1], text[2])]))
         (library / 'atomics' / 'T1234' / 'T1234.yaml').write_text(yaml.dump(entry(tests)))
         abilities, problems = await self.look_at(atomic_svc, tmp_path, library)
         assert len(abilities) == len(tests) and problems == set()
+        assert {platform for ability in abilities for platform in ability['platforms']} == {'windows', 'linux', 'darwin'}
 
     async def test_the_library_on_disk(self, atomic_svc, tmp_path):
         if not glob.glob(os.path.join(REPOSITORY, 'atomics', 'T*', 'T*.yaml')):

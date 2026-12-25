@@ -2,6 +2,7 @@
 import os
 import re
 import shlex
+from typing import Callable
 
 # The folder of an agent on its target. No variable of a shell stands in it, because some texts in quotes would keep that as it is.
 # Caldera fills in the paw, so that two agents on one computer do not touch the files of each other.
@@ -20,21 +21,24 @@ RE_PATTERN = re.compile(r'[\w.#-]*[\[{$%]')  # a name that only the shell knows:
 RE_QUOTE_IN_PATH = re.compile(r'''(?<![\s"'=])["'](?=[\\/][\w.*])|(?<=[\\/])["'](?=[\w*])''')  # "$folder"/file, "$folder/"*
 RE_TECHNIQUE = r'T\d{4}(?:\.\d{3})?'
 RE_BESIDE = re.compile(r'(?<![\w\\/])(?:\.?[\\/])?(?=%s[\\/])' % RE_TECHNIQUE)  # a path that starts in the folder of the library
-RE_NAMED = re.compile(r'''(?<![\w.-])(?<!%s[\\/])(?=%s["']?[\\/])''' % (EXTERNAL, RE_TECHNIQUE), re.IGNORECASE)  # such a path in any place
-RE_WEB_ADDRESS = re.compile(r'''\b(?:https?|ftp)://[^\s"'<>]+''', re.IGNORECASE)
+RE_NAMED = re.compile(r'''(?<![\w.-])(?=%s["']?[\\/])''' % RE_TECHNIQUE, re.IGNORECASE)  # such a path in any place
+RE_TECHNIQUE_NAMED = re.compile(r'(?<![\w.-])%s(?![\w-]|\.\w)' % RE_TECHNIQUE)
+RE_ALONE = r'''(?:^|[\s"',(])%s(?:$|[\s"',)])'''  # a name that is no part of a path
+RE_NOT_THERE = re.compile(r'''\b(?:https?|ftp)://[^\s"'<>]+|%s[\\/][^\s"']*''' % EXTERNAL, re.IGNORECASE)  # a web address or an external payload
 # $PathToAtomicsFolder + "...", and $x = $PathToAtomicsFolder: in an expression PowerShell takes a text only in quotes
 RE_PSH_ADDED, RE_PSH_SET, RE_PSH_ENDS = re.compile(r'''\s*\+\s*["'$]'''), re.compile(r'\$\w+\s*=\s*$'), re.compile(r'\s*(?:[;)]|$)', re.MULTILINE)
+RE_PSH_LISTED, RE_PSH_LIST_GOES_ON = re.compile(r'\w\([^()"]*$'), re.compile(r'\s*[,)]')  # [IO.Path]::Combine($PathToAtomicsFolder, ...)
 RE_CMD_TAKES_REST = re.compile(r'(?:^|[&|(])\s*@?(?:if|for)\b', re.IGNORECASE)  # whatever stands behind it on its line belongs to it
 
 
-class LibraryError(Exception):
-    pass
+class ConversionError(Exception):
+    """The text tells the user why a test is left out."""
 
 
 class LibraryOnTarget:
     """The library as one ability finds it on its target: only with the files that the ability names."""
 
-    def __init__(self, atomics_dir, platform, name, warn):
+    def __init__(self, atomics_dir: str, platform: str, name: str, warn: Callable[[str], None]):
         """
         :param atomics_dir: The atomics/ folder of the library on this server
         :param platform: Platform of the target
@@ -49,7 +53,7 @@ class LibraryOnTarget:
         self.folder = f'{agent_folder}{self.sign}{name}'
         self.external = f'{agent_folder}{self.sign}{EXTERNAL}'
 
-    def place_paths(self, text):
+    def place_paths(self, text: str) -> tuple[str, list[tuple[str, bool]]]:
         """
         Replace the folder of the library in a text with the one on the target.
 
@@ -68,7 +72,8 @@ class LibraryOnTarget:
                 paths.extend(self._find(rest))
             if match['share'] is not None:
                 folder = folder.split(':')[-1]
-            elif match[0][0] == '$' and (RE_PSH_ADDED.match(rest) or RE_PSH_SET.search(text[:match.start()]) and RE_PSH_ENDS.match(rest)):
+            elif match[0][0] == '$' and (RE_PSH_ADDED.match(rest) or RE_PSH_SET.search(text[:match.start()]) and RE_PSH_ENDS.match(rest)
+                                         or RE_PSH_LISTED.search(text[:match.start()]) and RE_PSH_LIST_GOES_ON.match(rest)):
                 folder = self._quoted_for_psh(folder)
             return folder + (match['quote'] or '')
 
@@ -78,22 +83,22 @@ class LibraryOnTarget:
                 self.warn(f'the file {file} of the library is not sent, because it is not clear how the test names it')
         return placed, list(dict.fromkeys(paths))
 
-    def files_of(self, paths):
+    def files_of(self, paths: list[tuple[str, bool]]) -> list[str]:
         """
         Return the files that the target needs, as paths in the library.
 
-        :raises LibraryError: If a folder has too many files to send them
+        :raises ConversionError: If a folder has too many files to send them
         """
         files = []
         for path, _ in filter(all, paths):  # not the library as a whole, and nothing that is not in it
             here = os.path.join(self.atomics_dir, path)
             found = [here] if os.path.isfile(here) else [os.path.join(folder, name) for folder, _, names in os.walk(here) for name in sorted(names)]
             if len(found) > MAX_FILES:
-                raise LibraryError(f'the folder {path} of the library has {len(found)} files, and at most {MAX_FILES} can be sent')
+                raise ConversionError(f'the folder {path} of the library has {len(found)} files, and at most {MAX_FILES} can be sent')
             files += [os.path.relpath(file, self.atomics_dir).replace(os.sep, '/') for file in filter(self._can_send, found)]
         return list(dict.fromkeys(files))
 
-    def set_up(self, paths, payloads, executor):
+    def set_up(self, paths: list[tuple[str, bool]], payloads: dict[str, str], executor: str) -> str:
         """
         Return the start of a command that puts each payload where the command looks for it. The agent has the payloads
         side by side in the folder where the command starts, and removes them behind it.
@@ -118,7 +123,7 @@ class LibraryOnTarget:
         return '; '.join([f'mkdir -p {shlex.join(folders)}'] + [f'cp {shlex.join(pair)}' for pair in files]
                          + ([f'chmod +x {shlex.join(programs)}'] if programs else []) + [''])
 
-    def take_away(self, paths, cleanup, executor):
+    def take_away(self, paths: list[tuple[str, bool]], cleanup: str, executor: str) -> str:
         """Return the cleanup with a last step that removes the folder of the ability. The external payloads stay for the next ability."""
         if all(path == EXTERNAL for path, _ in paths):
             return cleanup
@@ -143,9 +148,17 @@ class LibraryOnTarget:
         return "'%s'" % text.replace("'", "''")
 
     def _files_named_in(self, text):
-        """Return the files of the library that a text names in any way, but not as a part of a web address."""
-        text = RE_WEB_ADDRESS.sub('', text)
+        """Return the files of the library that a text names in any way: as a path, or with the technique and the name of the file as two texts."""
+        text = RE_NOT_THERE.sub('', text)
         named = [self._find('/' + text[start.end():])[-1][0] for start in RE_NAMED.finditer(text)]
+        for technique in RE_TECHNIQUE_NAMED.finditer(text):
+            path = re.sub(r'[\\/]+', '/', text[technique.start():].partition('\n')[0])
+            for folder, _, names in os.walk(os.path.join(self.atomics_dir, technique[0])):
+                for name in sorted(names):
+                    file = os.path.relpath(os.path.join(folder, name), self.atomics_dir).replace(os.sep, '/')
+                    apart = RE_LIBRARY.search(text) and all(re.search(RE_ALONE % re.escape(part), text) for part in (technique[0], name))
+                    if apart or path.startswith(file) and not re.match(r'[\w.-]', path[len(file):]):
+                        named.append(file)
         return [path for path in dict.fromkeys(named) if os.path.isfile(os.path.join(self.atomics_dir, path))]
 
     def _find(self, text):

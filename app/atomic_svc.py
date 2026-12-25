@@ -12,8 +12,8 @@ from subprocess import DEVNULL, PIPE, CalledProcessError, run
 
 from app.utility.base_world import BaseWorld
 from app.utility.base_service import BaseService
-from plugins.atomic.app.atomic_inputs import RE_VARIABLE, VARIABLE, with_variables
-from plugins.atomic.app.atomic_library import LibraryError, LibraryOnTarget
+from plugins.atomic.app.atomic_inputs import RE_FALSE_LIMIT, RE_VARIABLE, VARIABLE, with_variables
+from plugins.atomic.app.atomic_library import ConversionError, LibraryOnTarget
 
 PLATFORMS = dict(windows='windows', macos='darwin', linux='linux')
 EXECUTORS = dict(command_prompt='cmd', sh='sh', powershell='psh', bash='sh')
@@ -172,7 +172,7 @@ class AtomicService(BaseService):
                             at_ingested += 1
                     except Exception as e:
                         name = test.get('name') if isinstance(test, dict) else test
-                        reason = e if isinstance(e, LibraryError) else f'it cannot be read ({e!r})'
+                        reason = e if isinstance(e, ConversionError) else f'it cannot be read ({e!r})'
                         self.log.warning(f'Leaving out "{name}" of {entries.get("attack_technique")}: {reason}')
                         errors += 1
 
@@ -466,6 +466,8 @@ class AtomicService(BaseService):
         for variable, name in dict.fromkeys(RE_VARIABLE.findall(cleanup)):  # Caldera gives a cleanup only the values that its command had
             if name.startswith(VARIABLE.partition('%')[0]) and variable not in command:
                 command = MENTION.get(executor, MENTION['sh']) % variable + command
+        if RE_FALSE_LIMIT.search(command) or RE_FALSE_LIMIT.search(cleanup):
+            raise ConversionError('Caldera cannot fill in a variable in front of the signs ]}')
 
         return command, cleanup, list(dict.fromkeys(payloads.values()))
 

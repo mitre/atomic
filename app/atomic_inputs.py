@@ -2,11 +2,13 @@
 import re
 
 RE_VARIABLE = re.compile('(#{(.*?)})', re.DOTALL)
+# Caldera takes a variable and a later ]} on its line for a limit such as #{x[filters(max=3)]}. If it is none, the planning of the whole operation fails
+RE_FALSE_LIMIT = re.compile(r'#{(?!paw}).*]}')
 VARIABLE = 'atomic.%s.%s'  # technique and input. No variable of Caldera itself starts like this
 
 # A value that nobody can use as it is
 RE_EXAMPLE = re.compile('|'.join((
-    r'(?i:(?:^|[/\\])(?:path[/\\]to|your[/\\]path)(?:[/\\]|$))', r'(?i:^[a-z]:\\path\\)',  # /path/to/file, C:\Path\file
+    r'(?i:(?:^|[/\\])(?:path[/\\]+to|your[/\\]+path)(?:[/\\]|$))', r'(?i:^[a-z]:\\path\\)',  # /path/to/file, C:\Path\file
     r'^\[[^][]+\]$', r'^<[^<>]+>$', r'[/\\@=]<[A-Za-z][\w -]*>(?:[/\\:.]|$)', r'(?i:^n/a$)',  # [User specified], http://<ip>/x
     r'(?i:(?:replace|change)[-_ ]?(?:me|with)|insert[-_ ]?\w+[-_ ]?here)',
     r'(?i:(?<![a-z])your[-_]?(?:own|domain|company|organi[sz]ation|tenant|host|server|user|account|password|key|token|id|ip|api|'
@@ -26,6 +28,7 @@ RE_PRIVATE_ADDRESS = re.compile(r'(?:10\.\d+|172\.(?:1[6-9]|2\d|3[01])|192\.168)
 RE_ABOUT_COMPUTER = re.compile(r'computer|host|machine|server|system|domain|address|\bip\b', re.IGNORECASE)
 RE_COMPUTER = re.compile(r'(?!localhost(?::|$))[a-z][\w-]*(?:\.(?:local|lan|corp|internal))?(?::\d+)?', re.IGNORECASE)
 RE_SHARE = re.compile(r'\\\\(?!localhost\\)[a-z][\w-]*\\', re.IGNORECASE)  # \\computer\share
+RE_PERSON, RE_ABOUT_ACCOUNT = re.compile('[a-z]+[.][a-z]{5,}', re.IGNORECASE), re.compile(r'\b(?:user|account)\b', re.IGNORECASE)  # first.last; the ending of a file is shorter
 RE_CLOUD_ID = re.compile(r'(?:project|account|tenant|subscription|client)[-_]id$', re.IGNORECASE)
 RE_SCAN = re.compile('scan|sweep', re.IGNORECASE)
 RE_NEW = re.compile('(?<![a-z])new(?![a-z])|creat|be reset to', re.IGNORECASE)  # the test itself makes it
@@ -34,7 +37,8 @@ RE_NTLM = re.compile('[0-9a-f]{32}', re.IGNORECASE)
 RE_EVERYWHERE = re.compile('root|administrator|admin|system|guest', re.IGNORECASE)  # accounts that need no example
 # An example that stands in a command and not in an input. In quotes a name can have spaces.
 RE_EXAMPLE_IN_COMMAND = re.compile(r'''(?i:(?<=["'])MADE_UP(?:[/\\][\w.*()-]+)*(?:[ ][\w.*()][\w.*()/\\-]*)+[.]\w+(?=["']) | (?<![\w}.:/\\])MADE_UP(?:[/\\][\w.*-]*)*)
-                                       | \b[a-z]+-X{6,}\b'''.replace('MADE_UP', r'(?:[a-z]:)?[/\\](?:path[/\\]to|your[/\\]path)(?![\w-])'), re.VERBOSE)
+                                       | \b[a-z]+-X{6,}\b'''.replace(
+                                       'MADE_UP', r'(?:[a-z]:|~|\$\{?HOME\}?)?[/\\]{1,2}(?:path[/\\]{1,2}to|your[/\\]{1,2}path)(?![\w-])'), re.VERBOSE)
 RE_DISTINCT = re.compile(r'(?=.*[\W\d_]).{6,}')  # an example that no other value holds by chance, as a plain word can be
 
 # What an input is, told by the last word of its name
@@ -43,7 +47,7 @@ ACCOUNT = {'user', 'username', 'account', 'login', 'mailbox'}
 SECRET = {'password', 'pass', 'passwd', 'pwd', 'hash', 'ntlm', 'secret', 'credential', 'credentials'}
 
 
-def with_variables(entries, test):
+def with_variables(entries: dict, test: dict) -> tuple[dict, dict[str, str]]:
     """
     Replace every value of a test that is only an example with a variable of Caldera.
 
@@ -154,6 +158,8 @@ def _is_example(test, name, details, lines):
     if RE_EXAMPLE_DOMAIN.search(value):
         web = RE_WEB_ADDRESS.fullmatch(value)
         return not (web and (web[1] or any(RE_WEB_REQUEST.search(line) for line in lines if '#{%s}' % name in line)))
+    if RE_PERSON.fullmatch(value) and RE_ABOUT_ACCOUNT.search(str(details.get('description'))) and not RE_NEW.search(f'{name} {details.get("description")}'):
+        return True
     if _is_a(COMPUTER, name):
         scans = RE_SCAN.search(f'{test.get("name")} {details.get("description")}')
         if _words(name)[-1] == 'target' and not RE_ABOUT_COMPUTER.search(str(details.get('description'))):
@@ -170,10 +176,10 @@ def _meaning(test, name):
 
 
 def _fill_in(value, examples):
-    """Return a value with the variable for each example that stands in it as a whole word: name@made-up-project keeps the name."""
+    """Return a value with the variable for each example that stands in it as a whole word, not as a folder: name@made-up-project keeps the name."""
     for example, variable in examples.items():
         if RE_DISTINCT.fullmatch(example):
-            value = variable.join(re.split(r'(?<![\w/\\-])%s(?![\w-])' % re.escape(example), value))
+            value = variable.join(re.split(r'(?:(?<![\w/\\-])|(?<=://))%s(?![\w-])' % re.escape(example), value))
     return value
 
 
