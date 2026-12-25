@@ -280,6 +280,14 @@ class TestHandleMultilineCommands:
             f"Unexpected consecutive semicolons with only whitespace between them in: {result!r}"
         assert 'ip neighbour show' in result
 
+    @pytest.mark.parametrize('word', ['else', 'elseif ($b)', 'catch', 'finally', 'ELSE'])
+    def test_handle_multiline_command_powershell_statement_on_two_lines(self, word):
+        """In PowerShell, a ; in front of these words or behind an else would end the statement."""
+        assert AtomicService._handle_multiline_commands(f'x {{ 1 }}\n  {word} {{ 2 }}\n3', 'psh') == f'x {{ 1 }}   {word} {{ 2 }}; 3'
+        assert AtomicService._handle_multiline_commands('if ($a) { 1 } else\n{ 2 }\n3', 'psh') == 'if ($a) { 1 } else { 2 }; 3'
+        assert AtomicService._handle_multiline_commands('elsewhere\ncatchall', 'psh') == 'elsewhere; catchall'
+        assert AtomicService._handle_multiline_commands('if a; then b\nelse c\nfi', 'sh') == 'if a; then b; else c; fi'
+
     def test_whitespace_only_lines(self):
         commands = '\n'.join(['cmd1', '   ', 'cmd2'])
         result = AtomicService._handle_multiline_commands(commands, 'sh')

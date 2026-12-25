@@ -14,6 +14,7 @@ from app.utility.base_service import BaseService
 
 PLATFORMS = dict(windows='windows', macos='darwin', linux='linux')
 EXECUTORS = dict(command_prompt='cmd', sh='sh', powershell='psh', bash='sh')
+RE_PSH_GOES_ON = re.compile(r'(\belse\s*\n|\n\s*(else|elseif|catch|finally)\b)', re.IGNORECASE)  # one statement on two lines
 RE_VARIABLE = re.compile('(#{(.*?)})', re.DOTALL)
 PREFIX_HASH_LEN = 6
 
@@ -251,12 +252,13 @@ class AtomicService(BaseService):
             return ' && '.join(AtomicService._remove_dos_comment_lines(command_lines))
         else:
             return AtomicService._concatenate_shell_commands(AtomicService._remove_shell_comments(command_lines,
-                                                                                                  executor))
+                                                                                                  executor), executor)
 
     @staticmethod
-    def _concatenate_shell_commands(command_lines):
+    def _concatenate_shell_commands(command_lines, executor='sh'):
         """Concatenate multiple shell command lines. The ; character won't be added at the end of each command if the
-        command line ends in "then" or "do" or already ends with a ; character.
+        command line ends in "then" or "do" or already ends with a ; character, or if a PowerShell statement goes on in
+        the next line.
         Whitespace-only lines are skipped to avoid producing stray ';' separators."""
         to_concat = []
         non_empty_lines = [cmd for cmd in command_lines if cmd.strip()]
@@ -267,7 +269,8 @@ class AtomicService(BaseService):
                 if not re.search(r'\s+$', cmd):
                     to_concat.append(' ')
             elif index < num_lines - 1:
-                to_concat.append('; ')
+                goes_on = executor == 'psh' and RE_PSH_GOES_ON.search('\n'.join(non_empty_lines[index:index + 2]))
+                to_concat.append(' ' if goes_on else '; ')
         return ''.join(to_concat)
 
     @staticmethod
