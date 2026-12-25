@@ -319,6 +319,9 @@ class TestHandleMultilineCommands:
         ('$a =\n1,\n2 +\n3\n4', '$a = 1, 2 + 3; 4'),
         ('a `\n-b `\n-c\n1', 'a -b -c; 1'),
         ('<# it\'s\n# one #>\n1 # don\'t\n2 # don\'t\n3', '1; 2; 3'),
+        ('<# one #>\n1\n<# two #>\n2', '1; 2'),
+        ('if ($a)  \n  {  \n  1 }  \n  else  \n  { 2 }\n3', 'if ($a) { 1 } else { 2 }; 3'),
+        (' '.join(f'"{n}"' for n in range(12)) + ' |\na\nb', ' '.join(f'"{n}"' for n in range(12)) + ' | a; b'),
         ('$a = @{\nb=\n1\n"c"=\n2\n}\n$d.e +=\n3\n$f[0]=\n4\n5', '$a = @{ b= 1; "c"= 2; }; $d.e += 3; $f[0]= 4; 5'),
     ])
     def test_a_powershell_statement_on_several_lines_stays_whole(self, commands, want):
@@ -658,6 +661,7 @@ class TestEveryAtomicTestOnDisk:
         """The joined lines are one line. Nothing is lost, every text on several lines means the same, and no ; is where a statement goes on."""
         separator_inside = re.compile(r'[({,|=]\s*;|;\s*(?:[{|]|(?:else|elseif|catch|finally|until|param)\b)|\bparam\s*\([^()]*;', re.IGNORECASE)
         quoted_or_comment = re.compile(r"""@(["']) *\n(?:.*\n)*?\1@|'[^']*'|"[^"]*"|(?:^|\s)#(?!{).*""")
+        text_or_comment = re.compile(r"""'[^']*'|"(?:`.|[^"`])*"|<#[\s\S]*?#>|(?:^|[\s;])#(?!{).*""", re.MULTILINE)
         found, wrong = 0, []
         for file, test in tests_on_disk:
             executor = test['executor']
@@ -675,7 +679,8 @@ class TestEveryAtomicTestOnDisk:
                     on_one_line = AtomicService._powershell_text_on_one_line(part)
                     same_text &= on_one_line in joined and read_by_powershell(on_one_line) == read_by_powershell(part)
                     code = code.replace(part, on_one_line)
-                lost = '#' not in text and re.sub(r'[\s;]', '', joined) != re.sub(r'[\s;]', '', code)
+                code = text_or_comment.sub(lambda match: '' if match[0].strip()[0] in '<#' else match[0], code)
+                lost = re.sub(r'[\s;`]', '', joined) != re.sub(r'[\s;`]', '', code)
                 if lost or not same_text or '\n' in joined or separator_inside.search(re.sub(r'"(?:`.|[^"`])*"|\'[^\']*\'', '""', joined)):
                     wrong.append((file, test['name'], text))
         assert found >= self.AT_LEAST_IN_POWERSHELL
@@ -1257,14 +1262,15 @@ class TestPrereqFormater:
         atomic_svc.repo_dir = str(tmp_path)
         monkeypatch.setattr(atomic_svc, '_handle_attachment', os.path.basename)
         (tmp_path / 'atomics' / 'T1').mkdir(parents=True)
-        for file in 'abcd':
+        for file in 'abcde':
             (tmp_path / 'atomics' / 'T1' / file).touch()
         test = dict(name='test', executor=dict(name='sh', command='cat $PathToAtomicsFolder/T1/a', cleanup_command='rm $PathToAtomicsFolder/T1/d'),
                     dependencies=[dict(prereq_command='test -f $PathToAtomicsFolder/T1/b || exit 1', get_prereq_command='cp $PathToAtomicsFolder/T1/b x'),
+                                  dict(prereq_command='sh $PathToAtomicsFolder/T1/e || exit 1', get_prereq_command='install_it'),
                                   dict(prereq_command='test -f $PathToAtomicsFolder/T1/c || exit 1', get_prereq_command='echo "only a person can"')])
         command, cleanup, payloads = await atomic_svc._prepare_executor(test, 'linux', 'sh')
         assert 'PathToAtomicsFolder' not in command + cleanup
-        assert sorted(payloads) == ['a', 'b', 'd']
+        assert sorted(payloads) == ['a', 'b', 'd', 'e']
 
     @pytest.mark.parametrize('executor, shell', [(executor, shell) for executor, shell in LINKED if shell != 'psh'])
     async def test_a_program_in_quotes_can_be_an_installation(self, atomic_svc, executor, shell):
@@ -1294,7 +1300,7 @@ class TestPrereqFormater:
             psh=['Write-Host Loading; Invoke-It "x"', '"a" > x', '"a" | Set-Content x', '& "C:\\a b.exe"', 'write-host (Install-It)', 'Write-Hosts x', 'exit-it x'],
             cmd=['"C:\\a b\\c.exe"', "echo can't wait && install 'x'", 'echo a & install', 'echo a >> x'],
             sh=['"./a b"', 'echo "a"; install', 'echo a | tee x', "echo '#!/bin/sh' > x; echo 'b' >> x", 'echo "a" && install', 'echo a > "b c"'])
-        for message in ['', 'exit 1', 'echo ""', 'echo a text', 'echo "please write a > b"', *messages.get(shell, ['echo "a"; exit 1; ', "echo 'a; `b`'"])]:
+        for message in ['', 'exit 1', 'echo ""', 'echo a text', 'echo "please write a > b"', 'echo a && echo b', *messages.get(shell, ['echo "a"; exit 1; ', "echo 'a; `b`'"])]:
             with pytest.raises(ExtractionError):
                 await atomic_svc._prereq_formater(self.CHECK, message, shell, executor, 'the_command')
         with pytest.raises(ExtractionError):
