@@ -98,7 +98,7 @@ def _variables_of(technique, tests):
         try:
             inputs += [(_plain(name), _meaning(test, name)) for name in _made_up(test)]
             typed_in += [(_plain_example(match[0]), match[0]) for text in _texts(test) for match in _typed_in(text)]
-        except (AttributeError, KeyError, TypeError):
+        except (AttributeError, KeyError, TypeError, ValueError):
             continue
     variables = {}
     for name, meaning in dict.fromkeys(inputs + typed_in):

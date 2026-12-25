@@ -15,7 +15,7 @@ from collections import defaultdict
 
 import app.atomic_svc as atomic_svc_module
 import hook
-from app.atomic_inputs import COMPUTER, SECRET
+from app.atomic_inputs import ACCOUNT, COMPUTER, SECRET
 from app.atomic_library import MAX_FILES
 from app.atomic_svc import ABILITIES, EXECUTORS, RE_VARIABLE, UNFINISHED
 
@@ -380,12 +380,13 @@ class TestLibraryPaths:
         assert f'more than {MAX_FILES} files' in readme
 
     @pytest.mark.parametrize('broken', [
-        dict(input_arguments=dict(host='a text')), dict(executor=None), dict(executor=dict(name='sh')), dict(dependencies=['a text']), dict(input_arguments=['host'])
+        dict(input_arguments=dict(host='a text')), dict(executor=None), dict(executor=dict(name='sh')), dict(dependencies=['a text']), dict(input_arguments=['host']),
+        dict(input_arguments=dict(host=dict(default='HUGE_NUMBER')))
     ])
     async def test_a_broken_test_costs_only_itself(self, atomic_svc, tmp_path, library, caplog, broken):
         tests = [make_test('first', 'use #{host}', inputs=dict(host='victim-host')), dict(make_test('the_broken_one', 'x'), **broken),
                  make_test('number', 'use #{1}', inputs={1: '/path/to/x'}), make_test('last', 'cat /path/to/x')]
-        (library / 'atomics' / 'T1234' / 'T1234.yaml').write_text(yaml.dump(entry([*tests, 'no test'])))
+        (library / 'atomics' / 'T1234' / 'T1234.yaml').write_text(yaml.dump(entry([*tests, 'no test'])).replace('HUGE_NUMBER', '0x' + 'f' * 6000))
         abilities, problems = await TestWholeLibrary.look_at(atomic_svc, tmp_path, library)
         assert {ability['name']: next(parts_of(ability))[2] for ability in abilities} == {
             'first': 'use #{atomic.T1234.host}', 'number': 'use #{atomic.T1234.1}', 'last': 'cat #{atomic.T1234.path_to_x}'} and problems == set()
@@ -508,15 +509,16 @@ class TestMadeUpInputs:
             'login #{atomic.T1234.user}@#{atomic.T1234.host} #{atomic.T1234.password}', 'login art P@ssw0rd1', 'add #{atomic.T1234.host} P@ssw0rd1']
 
     WORDS = dict(computer=(COMPUTER, 'host hostname computer machine server dc controller ip address target node'),
+                 account=(ACCOUNT, 'user username account login mailbox'),
                  secret=(SECRET, 'password pass passwd pwd hash ntlm secret credential credentials'))
 
     @pytest.mark.parametrize('kind, word', [(kind, word) for kind, (_, words) in WORDS.items() for word in words.split()])
     async def test_a_word_tells_what_an_input_is(self, convert, kind, word):
-        """A name for a computer is made up, and so is a password for that computer."""
+        """A name for a computer is made up, and so are an account and a password for that computer."""
         inputs = {word: dict(description='The computer', default='lab1')} if kind == 'computer' else {word: '0123456789abcdef0123456789abcdef', 'host': 'lab1'}
         for name in (word, f'the_{word}', f'The{word.title()}'):
-            ability, = await convert(make_test('a', f'use #{{{name}}} #{{host}}', inputs={name if key == word else key: value for key, value in inputs.items()}))
-            assert next(parts_of(ability))[2].startswith(f'use #{{atomic.T1234.{name}}} ')
+            ability, = await convert(make_test('a', f'use #{{{name}}}@#{{host}}', inputs={name if key == word else key: value for key, value in inputs.items()}))
+            assert next(parts_of(ability))[2].startswith(f'use #{{atomic.T1234.{name}}}@')
 
     def test_every_word_is_looked_at(self):
         assert {kind: set(words.split()) for kind, (_, words) in self.WORDS.items()} == {kind: known for kind, (known, _) in self.WORDS.items()}
@@ -713,12 +715,62 @@ class TestOneBrokenPiece:
     @pytest.mark.parametrize('content', [
         b'atomic_tests: [', b'attack_technique: T1235\ndisplay_name: x\n', b'attack_technique: T1235\ndisplay_name: x\natomic_tests: abc\n',
         b'atomic_tests: 5\nattack_technique: T1235', b'atomic_tests: []\ndisplay_name: x\n', b'attack_technique: T1235\natomic_tests: []\n# \xff',
-        b'', b'- a', b'abc', b'attack_technique: T1235\natomic_tests: []\n---\n'
+        b'', b'- a', b'abc', b'attack_technique: T1235\natomic_tests: []\n---\nabc\n', pytest.param(b'[' * 20000, id='nested too deep')
     ])
     async def test_a_file_that_cannot_be_read_costs_only_itself(self, start_with, content):
         abilities, warnings = await start_with('atomics/T1235/T1235.yaml', content)
         assert sorted(abilities) == ['T1234 first', 'T1234 second']
         assert ['T1235.yaml' in warning and '\n' not in warning for warning in warnings] == [True]
+
+    @pytest.mark.parametrize('make', [os.mkdir, lambda file: os.symlink('nowhere', file), lambda file: os.close(os.open(file, os.O_CREAT, 0))],
+                             ids=['a folder', 'a link to nothing', 'no right to read'])
+    async def test_a_file_that_cannot_be_opened_costs_only_itself(self, server, caplog, make):
+        expected = await server()
+        shutil.rmtree(os.path.join(hook.data_dir, ABILITIES))
+        file = os.path.join(hook.data_dir, 'atomic-red-team', 'atomics', 'T1235', 'T1235.yaml')
+        os.remove(file)
+        make(file)
+        assert await server() == {name: ability for name, ability in expected.items() if name.startswith('T1234')}
+        assert [file in record.getMessage() for record in caplog.records if record.levelname == 'WARNING'] == [True]
+
+    async def test_an_empty_part_of_a_file_costs_nothing(self, server, start_with, library):
+        expected = await server()
+        content = (library / 'atomics' / 'T1235' / 'T1235.yaml').read_bytes()
+        assert await start_with('atomics/T1235/T1235.yaml', b'---\n---\n' + content + b'---\n') == (expected, [])
+
+    @pytest.mark.parametrize('broken', [None, 'abc', dict(type='attack-pattern', external_references=None), dict(
+        type='attack-pattern', external_references=[dict(source_name='mitre-attack', external_id=['T1235'])],
+        kill_chain_phases=[dict(kill_chain_name='mitre-attack', phase_name='discovery')])], ids=['nothing', 'text', 'no references', 'id'])
+    async def test_a_broken_technique_costs_no_other_its_tactic(self, server, start_with, library, broken):
+        expected = await server()
+        assert {ability['tactic'] for ability in expected.values()} == {'discovery'}
+        first, second = json.loads((library / self.STIX).read_text())['objects']
+        abilities, warnings = await start_with(self.STIX, json.dumps(dict(objects=[first, broken, second])).encode())
+        assert abilities == expected and ['1 entries' in warning and self.STIX in warning for warning in warnings] == [True]
+
+    async def test_a_file_that_cannot_be_written_costs_only_its_test(self, server, steps, caplog):
+        """Refuses each payload and each ability once, one after the other."""
+        expected, refused = await server(), 0
+        while True:
+            shutil.rmtree(os.path.join(hook.data_dir, ABILITIES))
+            caplog.clear()
+            left = [refused]
+
+            def _refuse(event, arguments, left=left):
+                if event == 'open' and arguments[2] & (os.O_WRONLY | os.O_RDWR):
+                    left[0] -= 1
+                    if left[0] == -1:
+                        raise PermissionError(errno.EACCES, 'Permission denied')
+            steps(_refuse)
+            abilities = await server()
+            steps(None)
+            if left[0] >= 0:
+                break
+            lost, = expected.keys() - abilities.keys()
+            assert abilities == {name: ability for name, ability in expected.items() if name != lost}
+            assert [f'"{lost}"' in record.getMessage() for record in caplog.records if record.levelname == 'WARNING'] == [True]
+            refused += 1
+        assert abilities == expected and refused == 2 * len(expected)
 
     @pytest.mark.parametrize('place', ['missing', 'empty folder', 'link', 'volume'])
     @pytest.mark.parametrize('killed', [False, True], ids=['git fails', 'killed'])
@@ -785,6 +837,16 @@ class TestOneBrokenPiece:
             except (yaml.YAMLError, UnicodeError, KeyError, TypeError):
                 return []
 
+        techniques = json.loads((library / self.STIX).read_text())['objects']
+
+        def whole_techniques(content):
+            """The ids of the techniques in a damaged enterprise-attack.json that are not damaged."""
+            try:
+                objects = json.loads(content)['objects']
+                return [technique['external_references'][0]['external_id'] for technique in techniques if isinstance(objects, list) and technique in objects]
+            except (ValueError, KeyError, TypeError):
+                return []
+
         expected, tried = await server(), 0
         assert len(expected) == 4
         for path in sorted(path for path in library.rglob('*') if path.is_file()):
@@ -802,6 +864,8 @@ class TestOneBrokenPiece:
                     assert len(abilities) == len(expected) or any(path.stem in warning for warning in warnings), (file, damaged)
                 else:
                     assert abilities.keys() == expected.keys(), (file, damaged)
+                    kept = whole_techniques(damaged) if file == self.STIX else ()
+                    assert all(abilities[name] == ability for name, ability in expected.items() if name.partition(' ')[0] in kept), (file, damaged)
         assert tried >= 600
 
     @pytest.fixture
@@ -813,7 +877,8 @@ class TestOneBrokenPiece:
         sys.addaudithook(_look)  # stays until the end of the process, but does nothing without stop
         return lambda stop: monkeypatch.setattr(TestOneBrokenPiece, 'stop', stop and staticmethod(stop))
 
-    @pytest.mark.parametrize('error', [Killed(), OSError(errno.ENOSPC, 'No space left on device')], ids=['killed', 'disk full'])
+    @pytest.mark.parametrize('error', [Killed(), *(OSError(number, os.strerror(number)) for number in (errno.ENOSPC, errno.EDQUOT))],
+                             ids=['killed', 'disk full', 'quota full'])
     async def test_an_import_that_did_not_end_is_done_again(self, server, steps, error):
         """Stops the import before each of its steps on the disk, one after the other. The next start brings everything, and nothing of before."""
         expected, stopped = await server(), 0

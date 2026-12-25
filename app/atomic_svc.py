@@ -225,10 +225,10 @@ class AtomicService(BaseService):
     @staticmethod
     def _read_library_file(filename):
         """
-        Return the content of a file of the library: a list, as a YAML file can have several parts.
+        Return the content of a file of the library: a list, as a YAML file can have several parts. Empty parts are left out.
         :raises ConversionError: If the file has no tests or does not tell their technique
         """
-        parts = BaseWorld.strip_yml(filename)
+        parts = [part for part in BaseWorld.strip_yml(filename) if part is not None]
         for key, kind in NEEDED_IN_FILE.items():
             if not parts or not all(isinstance(part, dict) and isinstance(part.get(key), kind) for part in parts):
                 raise ConversionError(f'{key} is missing or of a wrong kind')
@@ -260,7 +260,8 @@ class AtomicService(BaseService):
 
         If the STIX file is missing (eg. the repo could not be cloned because the
         host is offline) or cannot be read, abilities without a mapping fall back to
-        the 'redcanary-unknown' tactic rather than failing the import.
+        the 'redcanary-unknown' tactic rather than failing the import. An entry of
+        the file that cannot be read is left out, with one warning for all of them.
         """
         enterprise_attack_path = os.path.join(self.repo_dir, 'atomic_red_team', 'enterprise-attack.json')
 
@@ -269,15 +270,22 @@ class AtomicService(BaseService):
                              'mapping (offline?).' % enterprise_attack_path)
             return
 
+        broken = []
         try:
             with open(enterprise_attack_path, 'r', encoding='utf-8') as f:
                 mitre_json = json.load(f)
 
-            for phase_name, external_id in self._gen_single_match_tactic_technique(mitre_json):
-                if isinstance(phase_name, str):  # it becomes the name of a folder
-                    self.technique_to_tactics[external_id].append(phase_name)
+            for entry in mitre_json['objects']:
+                try:
+                    for phase_name, external_id in self._gen_single_match_tactic_technique(dict(objects=[entry])):
+                        if isinstance(phase_name, str):  # it becomes the name of a folder
+                            self.technique_to_tactics[external_id].append(phase_name)
+                except Exception as e:
+                    broken.append(self._reason(e))
         except Exception as e:
             self.log.warning(f'ATT&CK STIX ({enterprise_attack_path}) not used: {self._reason(e)}. Importing abilities without tactic mapping.')
+        if broken:
+            self.log.warning(f'Leaving out {len(broken)} entries of the ATT&CK STIX ({enterprise_attack_path}). The first one: {broken[0]}')
 
     def _handle_attachment(self, attachment_path):
         # attachment_path must be a POSIX path
