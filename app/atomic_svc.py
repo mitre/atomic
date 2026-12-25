@@ -407,8 +407,10 @@ class AtomicService(BaseService):
             prereq, payloads_prereq = await self._prepare_cmd(test, platform, prereq_type,
                                                               dependence.get('get_prereq_command') or '')
             try:
-                command = await self._prereq_formater(prereq_test, prereq, prereq_shell, executor, command)
-                payloads.extend(payloads_test + payloads_prereq)
+                with_prereq = await self._prereq_formater(prereq_test, prereq, prereq_shell, executor, command)
+                if with_prereq != command:
+                    payloads.extend(payloads_test + payloads_prereq)
+                command = with_prereq
             except ExtractionError:
                 self.log.debug(f'Skipping pre-req for "{test["name"]}"')
         cleanup, payloads_cleanup = await self._prepare_cmd(test, platform, executor,
@@ -513,6 +515,8 @@ class AtomicService(BaseService):
             script = re.sub(r'(\\*)"', r'\1\1\\"', script)
             if script.endswith('\\'):
                 script += ' '
+        elif caller_type == 'psh' and script.endswith('"'):
+            script += ' '  # PowerShell puts quotes around a text with a space outside of quotes, and cmd takes the outer quotes away
         if caller_type == 'psh':
             script = RE_PSH_SINGLE_QUOTE.sub(r'\1\1', script)
             return f"{OWN_SHELL[script_type]} '{script}'"

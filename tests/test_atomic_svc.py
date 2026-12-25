@@ -34,6 +34,10 @@ class TestModuleConstants:
     def test_executors_mapping(self):
         assert EXECUTORS == {'command_prompt': 'cmd', 'sh': 'sh', 'powershell': 'psh', 'bash': 'sh'}
 
+    def test_own_shells(self):
+        """Each shell runs the text behind these words and then ends."""
+        assert OWN_SHELL == {'cmd': 'cmd /c', 'sh': 'sh -c', 'bash': 'bash -c', 'psh': 'powershell -ExecutionPolicy Bypass -command'}
+
     def test_re_variable_pattern(self):
         m = RE_VARIABLE.search('#{my_var}')
         assert m is not None
@@ -1108,7 +1112,7 @@ class TestPrereqFormater:
     @pytest.mark.parametrize('text', [
         'say "two words"', 'say "C:\\a dir\\"', '"C:\\a dir\\a.exe" "b c"', 'say C:\\dir\\', 'say \\\\server\\"a share"', 'say "odd', 'odd" & say "x',
         'a & b && c | d || e', '(a) > b 2>&1 < c ^ d', '"a & b" & (c "d | e")', "say 'one' \u2019two\u2019 it's", 'say `"tick`" $HOME $(x) \\"y\\"',
-        'say !x! #{open} # {}', 'oneword'
+        'say "a ^b < c > d | e & (f) ^" g', 'say !x! #{open} # {}', 'oneword'
     ])
     async def test_a_shell_gets_its_text_whole(self, atomic_svc, executor, shell, text):
         """Quotes, backslashes and signs of the text mean the same as in a file of that shell."""
@@ -1125,6 +1129,23 @@ class TestPrereqFormater:
             assert (command, len(caplog.records)) == ('the_command', 1)
         else:
             assert shells_of(command, executor) == (FORM[executor](1), [(shell, self.CHECK), (shell, install)])
+
+    @pytest.mark.parametrize('name, prereq_name', [
+        (name, prereq_name) for name, prereq_name in itertools.product(EXECUTORS, EXECUTORS)
+        if (prereq_name if prereq_name in OWN_SHELL else EXECUTORS[prereq_name]) in LINKS[EXECUTORS[name]]
+    ])
+    async def test_each_part_of_a_test_is_read_as_its_shell_does(self, atomic_svc, name, prereq_name):
+        """The command and the cleanup have the lines and comments of the executor, the prereqs those of their own shell."""
+        shell, executor = prereq_name if prereq_name in OWN_SHELL else EXECUTORS[prereq_name], EXECUTORS[name]
+        sign = {part: ('rem', ' && ') if part == 'cmd' else ('#', '; ') for part in (executor, shell)}
+        check, install, command, cleanup = [f'{sign[part][0]} a note\n{text} 1\n{text} 2' for part, text in (
+            (shell, 'EXIT'), (shell, 'get'), (executor, 'the_command'), (executor, 'clean'))]
+        test = dict(name='test', dependency_executor_name=prereq_name, executor=dict(name=name, command=command, cleanup_command=cleanup),
+                    dependencies=[dict(prereq_command=check, get_prereq_command=install)])
+        command, cleanup, _ = await atomic_svc._prepare_executor(test, 'windows', executor)
+        assert cleanup == sign[executor][1].join(['clean 1', 'clean 2'])
+        assert shells_of(command, executor) == (FORM[executor](1) + sign[executor][1].join([' 1', 'the_command 2']),
+                                                [(shell, sign[shell][1].join([f'{text} 1', f'{text} 2'])) for text in ('EXIT', 'get')])
 
     async def test_each_pair_of_executors_has_its_prereq_or_a_warning(self, atomic_svc, caplog):
         """A test can name any executor for its command, and any other or none for its prereqs."""
@@ -1169,6 +1190,24 @@ class TestPrereqFormater:
         command, cleanup, payloads = await atomic_svc._prepare_executor(test, 'linux', 'sh')
         assert 'PathToAtomicsFolder' not in command + cleanup
         assert sorted(payloads) == ['a', 'b', 'd']
+
+    @pytest.mark.parametrize('executor, shell', [(executor, shell) for executor, shell in LINKED if shell != 'psh'])
+    async def test_a_program_in_quotes_can_be_an_installation(self, atomic_svc, executor, shell):
+        install = '"C:\\a dir (x86)\\a.exe"'
+        command = await atomic_svc._prereq_formater(self.CHECK, install, shell, executor, 'the_command')
+        assert shells_of(command, executor) == (FORM[executor](1), [(shell, self.CHECK), (shell, install)])
+
+    async def test_a_prereq_that_is_left_out_has_no_payloads(self, atomic_svc, tmp_path, monkeypatch):
+        """This also goes for a prereq whose shell cannot be started from the command."""
+        atomic_svc.repo_dir = str(tmp_path)
+        monkeypatch.setattr(atomic_svc, '_handle_attachment', os.path.basename)
+        (tmp_path / 'atomics' / 'T1').mkdir(parents=True)
+        (tmp_path / 'atomics' / 'T1' / 'a').touch()
+        for name, prereq_name in itertools.product(EXECUTORS, EXECUTORS):
+            test = dict(name='test', dependency_executor_name=prereq_name, executor=dict(name=name, command='the_command'),
+                        dependencies=[dict(prereq_command=self.CHECK, get_prereq_command='get $PathToAtomicsFolder/T1/a')])
+            command, _, payloads = await atomic_svc._prepare_executor(test, 'linux', EXECUTORS[name])
+            assert payloads == ([] if command == 'the_command' else ['a']), (name, prereq_name)
 
     async def test_a_file_written_with_echo_is_no_message(self, atomic_svc):
         """An installation that only prints a text is left out, one that writes the text into a file is not."""
