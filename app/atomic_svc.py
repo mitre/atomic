@@ -52,6 +52,7 @@ FOLDER_ID_LEN = 8
 NEEDED_IN_FILE = dict(attack_technique=str, atomic_tests=list)  # without these, no test of a file of the library can be imported
 ABILITIES = 'abilities'  # the folder in data/ from which Caldera loads them. If it is there, the import is finished
 UNFINISHED = '.new'  # ending of a folder that gets its real name only when everything is in it
+COMPLETE = '.complete'  # folder in the library with a whole clone, from which the parts are still moved up
 NO_ROOM = (errno.ENOSPC, errno.EDQUOT)  # the disk is full: no fault of a test
 
 
@@ -81,7 +82,8 @@ class AtomicService(BaseService):
 
         On every startup this:
           * clones the repo (shallow) if it is missing or empty;
-          * otherwise fetches the latest HEAD and fast-forwards to it.
+          * otherwise fetches the latest HEAD and fast-forwards to it, if the
+            folder is a git checkout of its own.
 
         Both the atomic tests (atomics/) and the bundled ATT&CK STIX
         (atomic_red_team/enterprise-attack.json) are refreshed together, so the
@@ -92,38 +94,50 @@ class AtomicService(BaseService):
         nothing is on disk and the clone fails, the import is skipped instead of
         crashing the plugin. You can use a specific url via the `repo_url`
         parameter (eg. if you want to use a fork).
+        :raises OSError: If the parts of a new clone cannot be moved to their place. The next start tries it again
         """
         if not repo_url:
             repo_url = 'https://github.com/redcanaryco/atomic-red-team.git'
 
-        if not os.path.exists(self.repo_dir) or not set(os.listdir(self.repo_dir)) - {UNFINISHED}:
+        complete = os.path.join(self.repo_dir, COMPLETE)
+        if os.path.isdir(complete):
+            self.log.debug('the last start did not move everything of the clone to its place')
+        elif not os.path.exists(self.repo_dir) or not set(os.listdir(self.repo_dir)) - {UNFINISHED}:
             self.log.debug('cloning repo %s' % repo_url)
-            unfinished, whole = self.repo_dir + UNFINISHED, True
+            unfinished, finished = self.repo_dir + UNFINISHED, self.repo_dir
             try:
                 os.rmdir(self.repo_dir)
             except FileNotFoundError:
                 pass
             except OSError:  # a mounted volume or a link: no other folder can take its place, so its content comes one by one
-                unfinished, whole = os.path.join(self.repo_dir, UNFINISHED), False
+                unfinished, finished = os.path.join(self.repo_dir, UNFINISHED), complete
             shutil.rmtree(unfinished, ignore_errors=True)
             try:
                 run(['git', 'clone', '--depth', '1', repo_url, unfinished],
                     check=True, stdout=DEVNULL, stderr=DEVNULL)
-                if whole:
-                    os.replace(unfinished, self.repo_dir)
-                else:
-                    for name in os.listdir(unfinished):
-                        os.replace(os.path.join(unfinished, name), os.path.join(self.repo_dir, name))
-                    os.rmdir(unfinished)
+                os.replace(unfinished, finished)
                 self.log.debug('clone complete')
             except (CalledProcessError, OSError) as e:
-                self.log.warning('Could not clone Atomic Red Team repo (offline?): %s. '
+                shutil.rmtree(unfinished, ignore_errors=True)  # it can fill the disk
+                self.log.warning('Could not clone Atomic Red Team repo (offline, or no room or no right to write in %s?): %s. '
                                  'Atomic abilities will be unavailable until a startup '
-                                 'with network access succeeds.' % e)
-            return
+                                 'that can clone it.' % (self.repo_dir, e))
+        else:
+            # Repo already on disk -> refresh it, but never fail if offline.
+            await self._update_atomic_red_team_repo()
 
-        # Repo already on disk -> refresh it, but never fail if offline.
-        await self._update_atomic_red_team_repo()
+        if os.path.isdir(complete):
+            for name in os.listdir(complete):
+                os.replace(os.path.join(complete, name), os.path.join(self.repo_dir, name))
+            os.rmdir(complete)
+
+    def _is_own_checkout(self):
+        """Tell if git works in the library itself. Without a .git there, or with a broken one, it takes a checkout around it: that of the plugin."""
+        try:
+            return run(['git', 'rev-parse', '--git-dir'], cwd=self.repo_dir, check=True,
+                       stdout=PIPE, stderr=DEVNULL, text=True).stdout.strip() == '.git'
+        except (CalledProcessError, OSError):
+            return False
 
     async def _update_atomic_red_team_repo(self):
         """
@@ -135,6 +149,11 @@ class AtomicService(BaseService):
         on-disk copy keeps working. Restoring a deleted tracked file (eg. the
         STIX) is done from the local git object store and works offline.
         """
+        if not self._is_own_checkout():
+            self.log.warning('Not updating %s: git is missing, or cannot use the folder as a checkout of its own. '
+                             'Using the existing on-disk copy.' % self.repo_dir)
+            return
+
         try:
             run(['git', 'fetch', '--depth', '1', 'origin', 'HEAD'],
                 cwd=self.repo_dir, check=True, stdout=DEVNULL, stderr=DEVNULL)

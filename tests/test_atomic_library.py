@@ -671,9 +671,9 @@ class TestOneBrokenPiece:
     def server(self, tmp_path, library, monkeypatch):
         """A server with an empty plugin. git brings the small library, file by file -> a function that starts the server and returns its abilities."""
         (library / 'atomic_red_team').mkdir()
-        tactics = [dict(type='attack-pattern', external_references=[dict(source_name='mitre-attack', external_id=f'T{number}')],
+        tactics = [dict(type='attack-pattern', name='Découverte', external_references=[dict(source_name='mitre-attack', external_id=f'T{number}')],
                         kill_chain_phases=[dict(kill_chain_name='mitre-attack', phase_name='discovery')]) for number in (1234, 1235)]
-        (library / self.STIX).write_text(json.dumps(dict(objects=tactics)))
+        (library / self.STIX).write_text(json.dumps(dict(objects=tactics), ensure_ascii=False), encoding='utf-8')
         for technique in ('T1234', 'T1235'):
             tests = [make_test(f'{technique} {name}', 'use #{host} PathToAtomicsFolder/T1234/src/a.sh', inputs=dict(host='victim-host'),
                                dependencies=[prereq('test -f x || exit 1', 'touch x')]) for name in ('first', 'second')]
@@ -687,7 +687,7 @@ class TestOneBrokenPiece:
                 if os.path.exists(command[-1]) and os.listdir(command[-1]):
                     raise subprocess.CalledProcessError(128, command)
                 shutil.copytree(library, command[-1], dirs_exist_ok=True)
-            return subprocess.CompletedProcess(command, 0, stdout='')
+            return subprocess.CompletedProcess(command, 0, stdout='.git\n')  # what git says in a folder that is a checkout of its own
 
         async def _start():
             await hook.enable({})
@@ -744,7 +744,7 @@ class TestOneBrokenPiece:
     async def test_a_broken_technique_costs_no_other_its_tactic(self, server, start_with, library, broken):
         expected = await server()
         assert {ability['tactic'] for ability in expected.values()} == {'discovery'}
-        first, second = json.loads((library / self.STIX).read_text())['objects']
+        first, second = json.loads((library / self.STIX).read_text(encoding='utf-8'))['objects']
         abilities, warnings = await start_with(self.STIX, json.dumps(dict(objects=[first, broken, second])).encode())
         assert abilities == expected and ['1 entries' in warning and self.STIX in warning for warning in warnings] == [True]
 
@@ -772,28 +772,42 @@ class TestOneBrokenPiece:
             refused += 1
         assert abilities == expected and refused == 2 * len(expected)
 
-    @pytest.mark.parametrize('place', ['missing', 'empty folder', 'link', 'volume'])
-    @pytest.mark.parametrize('killed', [False, True], ids=['git fails', 'killed'])
-    async def test_the_library_comes_whatever_its_folder_is(self, server, library, tmp_path, monkeypatch, place, killed):
-        """The first clone brings only a part. The next start brings everything, and the one behind it keeps it."""
+    @pytest.fixture(params=['missing', 'empty folder', 'link', 'volume'])
+    def new_server(self, request, server, library, tmp_path, monkeypatch):
+        """Each kind of folder that the library can get -> a function that empties the plugin and makes this folder."""
         (library / '.git').mkdir()
-        expected, git = await server(), atomic_svc_module.run
-        repository = os.path.join(hook.data_dir, 'atomic-red-team')
-        for folder in os.listdir(hook.data_dir):
-            shutil.rmtree(os.path.join(hook.data_dir, folder))
-        if place != 'missing':
-            os.mkdir(tmp_path / 'elsewhere' if place == 'link' else repository)
-        if place == 'link':
-            os.symlink(tmp_path / 'elsewhere', repository)
+        repository, busy = os.path.join(hook.data_dir, 'atomic-red-team'), set()
+
+        def _new_server():
+            busy.clear()
+            for folder in os.listdir(hook.data_dir):
+                folder = os.path.join(hook.data_dir, folder)
+                os.unlink(folder) if os.path.islink(folder) else shutil.rmtree(folder)
+            shutil.rmtree(tmp_path / 'elsewhere', ignore_errors=True)
+            if request.param != 'missing':
+                os.mkdir(tmp_path / 'elsewhere' if request.param == 'link' else repository)
+            if request.param == 'link':
+                os.symlink(tmp_path / 'elsewhere', repository)
+            if request.param == 'volume':
+                busy.add(repository)
 
         def _busy(step):
             def _step(*paths, **options):
-                if repository in paths:
+                if busy & {*paths}:
                     raise OSError(errno.EBUSY, 'Resource busy')
                 return step(*paths, **options)
             return _step
-        for name in ('rmdir', 'rename', 'replace') if place == 'volume' else ():
+        for name in ('rmdir', 'rename', 'replace'):
             monkeypatch.setattr(os, name, _busy(getattr(os, name)))
+        yield _new_server
+        assert sorted(os.listdir(hook.data_dir)) == [ABILITIES, 'atomic-red-team'] and set(os.listdir(repository)) == set(os.listdir(library))
+        assert os.path.islink(repository) == (request.param == 'link')
+
+    @pytest.mark.parametrize('killed', [False, True], ids=['git fails', 'killed'])
+    async def test_the_library_comes_whatever_its_folder_is(self, server, new_server, monkeypatch, killed):
+        """The first clone brings only a part. The next start brings everything, and the one behind it keeps it."""
+        expected, git = await server(), atomic_svc_module.run
+        new_server()
 
         def _failing_git(command, check=False, **_):
             git(command)
@@ -806,12 +820,20 @@ class TestOneBrokenPiece:
         monkeypatch.setattr(atomic_svc_module, 'run', _failing_git)
         try:
             assert await server() == {}
+            assert not [file for file in os.listdir(hook.data_dir) if file != 'atomic-red-team'] and not glob.glob(f'{hook.data_dir}/*/.*')  # no half clone
         except Killed:
             pass
         monkeypatch.setattr(atomic_svc_module, 'run', git)
         assert await server() == expected == await server()
-        assert sorted(os.listdir(hook.data_dir)) == [ABILITIES, 'atomic-red-team'] and set(os.listdir(repository)) == set(os.listdir(library))
-        assert os.path.islink(repository) == (place == 'link')
+
+    async def test_a_part_of_a_clone_never_gets_into_a_library_that_somebody_puts_there(self, server, library):
+        expected = await server()
+        shutil.rmtree(os.path.join(hook.data_dir, ABILITIES))
+        repository = os.path.join(hook.data_dir, 'atomic-red-team')
+        os.makedirs(os.path.join(repository, UNFINISHED, 'atomics'))
+        with open(os.path.join(repository, UNFINISHED, 'README'), 'w') as file:
+            file.write('from the clone')
+        assert await server() == expected and set(os.listdir(repository)) - {UNFINISHED} == set(os.listdir(library))
 
     async def test_whatever_is_broken_costs_only_itself(self, server, start_with, library):
         """Breaks every file of the library, and every value in the files that the import reads, in several ways."""
@@ -837,7 +859,7 @@ class TestOneBrokenPiece:
             except (yaml.YAMLError, UnicodeError, KeyError, TypeError):
                 return []
 
-        techniques = json.loads((library / self.STIX).read_text())['objects']
+        techniques = json.loads((library / self.STIX).read_text(encoding='utf-8'))['objects']
 
         def whole_techniques(content):
             """The ids of the techniques in a damaged enterprise-attack.json that are not damaged."""
@@ -865,6 +887,7 @@ class TestOneBrokenPiece:
                 else:
                     assert abilities.keys() == expected.keys(), (file, damaged)
                     kept = whole_techniques(damaged) if file == self.STIX else ()
+                    assert kept or file != self.STIX or any(file in warning for warning in warnings), damaged
                     assert all(abilities[name] == ability for name, ability in expected.items() if name.partition(' ')[0] in kept), (file, damaged)
         assert tried >= 600
 
@@ -877,16 +900,16 @@ class TestOneBrokenPiece:
         sys.addaudithook(_look)  # stays until the end of the process, but does nothing without stop
         return lambda stop: monkeypatch.setattr(TestOneBrokenPiece, 'stop', stop and staticmethod(stop))
 
-    @pytest.mark.parametrize('error', [Killed(), *(OSError(number, os.strerror(number)) for number in (errno.ENOSPC, errno.EDQUOT))],
-                             ids=['killed', 'disk full', 'quota full'])
-    async def test_an_import_that_did_not_end_is_done_again(self, server, steps, error):
+    @pytest.mark.parametrize('new_server, error', [
+        *((place, Killed()) for place in ('missing', 'link', 'volume')),
+        *(('missing', OSError(number, os.strerror(number))) for number in (errno.ENOSPC, errno.EDQUOT))], indirect=['new_server'])
+    async def test_an_import_that_did_not_end_is_done_again(self, server, new_server, library, steps, error):
         """Stops the import before each of its steps on the disk, one after the other. The next start brings everything, and nothing of before."""
         expected, stopped = await server(), 0
         before = os.path.join(hook.data_dir, ABILITIES + UNFINISHED, 'discovery')
         assert len(expected) == 4
         while True:
-            for folder in os.listdir(hook.data_dir):
-                shutil.rmtree(os.path.join(hook.data_dir, folder))
+            new_server()
             os.makedirs(before)
             with open(os.path.join(before, 'old.yml'), 'w') as file:
                 file.write(yaml.dump([dict(name='from an older library')]))
@@ -905,6 +928,7 @@ class TestOneBrokenPiece:
             steps(None)
             assert await server() == expected, f'stopped before step {stopped}'
             assert sorted(os.listdir(hook.data_dir)) == [ABILITIES, 'atomic-red-team']
+            assert set(os.listdir(os.path.join(hook.data_dir, 'atomic-red-team'))) == set(os.listdir(library))
             if left[0] >= 0:
                 break
             stopped += 1
@@ -916,3 +940,99 @@ class TestOneBrokenPiece:
         (library / 'more.yaml').write_text(yaml.dump(entry([make_test('more', 'ls')])))
         await atomic_svc.populate_data_directory(str(library / 'more.yaml'))
         assert (await server()).keys() == {*expected, 'more'}
+
+    @pytest.fixture
+    def git(self, monkeypatch):
+        """The real git, with no settings of this computer -> a function that calls it in a folder."""
+        for name in [name for name in os.environ if name.startswith('GIT_')]:
+            monkeypatch.delenv(name)
+        settings = dict(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+        for name, value in dict(settings, **{f'GIT_{who}_{what}': 'x@x.invalid' for who in ('AUTHOR', 'COMMITTER') for what in ('NAME', 'EMAIL')}).items():
+            monkeypatch.setenv(name, value)
+        return lambda folder, *command: subprocess.run(['git', *command], cwd=folder, check=True, capture_output=True)
+
+    @pytest.fixture
+    def git_server(self, git, server, library, monkeypatch):
+        """The server with the small library as a repository that the real git clones."""
+        self.commit(git, library)
+
+        def _run(command, **options):
+            return subprocess.run([str(library) if part.startswith('https:') else part for part in command], **options)
+        monkeypatch.setattr(atomic_svc_module, 'run', _run)
+        return server
+
+    @staticmethod
+    def commit(git, folder):
+        git(folder, 'init', '-q')
+        git(folder, 'add', '-A')
+        git(folder, 'commit', '-q', '-m', 'x')
+
+    @staticmethod
+    def content_of(folder, without=()):
+        """Every file below a folder, that of git included."""
+        return {path: path.read_bytes() for path in folder.rglob('*') if path.is_file() and not any(part in path.parents for part in without)}
+
+    @pytest.mark.parametrize('place', ['plugin', 'plugin as a submodule', 'server'])
+    async def test_git_changes_nothing_outside_of_the_library(self, git_server, git, library, tmp_path, place):
+        """Starts with every choice of the parts of the library, and with each part of its .git missing, below a checkout that has a newer version."""
+        plugin, data = tmp_path / 'server' / 'plugins' / 'atomic', tmp_path / 'server' / hook.data_dir
+        expected = await git_server()
+        whole = tmp_path / 'whole'
+        shutil.move(data / 'atomic-red-team', whole)
+        outside = tmp_path / 'server' if place == 'server' else plugin
+        (outside / '.gitignore').write_text('data/\npayloads/\n')
+        if place == 'plugin as a submodule':
+            git(outside, 'init', '-q', '--separate-git-dir', str(tmp_path / 'server' / 'modules'))
+        for text in ('old', 'new'):
+            (outside / 'README').write_text(text)
+            self.commit(git, outside)
+        git(outside, 'clone', '-q', '--bare', '.', str(tmp_path / 'origin'))
+        git(outside, 'remote', 'add', 'origin', str(tmp_path / 'origin'))
+        git(outside, 'reset', '-q', '--hard', 'HEAD~1')
+        (outside / 'README').write_text('a change of the user')
+        before = self.content_of(tmp_path / 'server', without=(data, plugin / 'payloads'))
+        assert len(before) > 10
+
+        parts = sorted(os.listdir(whole))
+        missing = [chosen for number in range(len(parts) + 1) for chosen in itertools.combinations(parts, number)]
+        missing += [(os.path.join('.git', part),) for part in sorted(os.listdir(whole / '.git'))]
+        assert len(parts) == 3 and len(missing) >= 8 + 5
+        for names in missing:
+            for folder in os.listdir(data):
+                shutil.rmtree(data / folder)
+            shutil.copytree(whole, data / 'atomic-red-team')
+            for name in names:
+                path = data / 'atomic-red-team' / name
+                shutil.rmtree(path) if path.is_dir() else path.unlink()
+            abilities = await git_server()
+            assert self.content_of(tmp_path / 'server', without=(data, plugin / 'payloads')) == before, names
+            assert abilities == expected or {'atomics', 'atomic_red_team'} & {*names}, names
+
+    async def test_the_library_is_updated_and_no_failure_of_git_stops_the_import(self, git_server, git, library, monkeypatch):
+        """Refuses each command of git once, as if it failed and as if there was no git."""
+        old, run = await git_server(), atomic_svc_module.run
+        tests = [make_test('new', 'ls')]
+        (library / 'atomics' / 'T1234' / 'T1234.yaml').write_text(yaml.dump(entry(tests)))
+        self.commit(git, library)
+        new = {'new', *(name for name in old if name.startswith('T1235'))}
+        repository = os.path.join(hook.data_dir, 'atomic-red-team')
+        shutil.copytree(repository, 'keep')
+        for error in (FileNotFoundError('git'), subprocess.CalledProcessError(128, 'git')):
+            for refused in itertools.count():
+                shutil.rmtree(hook.data_dir)
+                shutil.copytree('keep', repository)
+                os.remove(os.path.join(repository, self.STIX))
+                left = [refused]
+
+                def _run(command, left=left, error=error, **options):
+                    left[0] -= 1
+                    if left[0] == -1:
+                        raise error
+                    return run(command, **options)
+                monkeypatch.setattr(atomic_svc_module, 'run', _run)
+                abilities = await git_server()
+                if left[0] >= 0:
+                    break
+                assert abilities.keys() in (old.keys(), new), refused
+            assert abilities.keys() == new and {ability['tactic'] for ability in abilities.values()} == {'discovery'}
+            assert refused >= 4
