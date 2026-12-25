@@ -26,7 +26,7 @@ RE_PSH_BRACKET = re.compile(r'`.|\bdo\s*{|[$@]?\(|[{})]', re.IGNORECASE)
 PSH_OPERATORS = 'and|or|xor|not|[ci]?(?:eq|ne|[gl][et]|(?:not)?(?:like|match|contains|in)|replace|split|join)'
 RE_PSH_GOES_ON = re.compile(r'(?:(?<!`)[({,|=]|\s\+|\s-(?:%s))\n|\n(?:[{|]|(?:else|elseif|catch|finally|until|param)\b)' % PSH_OPERATORS, re.IGNORECASE)
 RE_PSH_MAY_GO_ON = re.compile(r'[\0)]\.\n')  # a . behind a text or a bracket
-RE_ECHO_TO_FILE = re.compile(r'echo "[^"]*"\s*>')
+RE_PRINTS = re.compile(r'\s*(?:(?:echo|write-host|write-output|exit)(?![\w-])[^<>|&(]*)?', re.IGNORECASE)  # a command that only prints a text
 RE_VARIABLE = re.compile('(#{(.*?)})', re.DOTALL)
 PREFIX_HASH_LEN = 6
 
@@ -476,9 +476,7 @@ class AtomicService(BaseService):
         :return: Full formed, staged command
         """
         prereq = prereq.rstrip()
-        if not prereq or 'exit' not in prereq_test.lower() or \
-                (prereq.startswith('echo "') and not RE_ECHO_TO_FILE.match(prereq)) or \
-                (prereq.startswith('echo ') and ('Run' in prereq or 'Sorry,' in prereq)):
+        if 'exit' not in prereq_test.lower() or self._only_prints(prereq, prereq_type):
             if self.processing_debug:
                 self.log.debug(f'Action ({prereq}) cannot be automated automatically.')
                 if prereq.startswith('echo'):
@@ -499,6 +497,17 @@ class AtomicService(BaseService):
         if exec_type == 'psh':
             return f'{prereq_test}; if ($LASTEXITCODE -ne 0) {{ {prereq} }}; {ability_command}'
         return f'{prereq_test} || {prereq}; {ability_command}'
+
+    @staticmethod
+    def _only_prints(script, script_type):
+        """
+        Tell if a script does nothing, or nothing but print a text for a person.
+        :param script: What the shell has to run, as one line
+        :param script_type: Which shell the script targets (psh, sh, bash, cmd)
+        """
+        quotes = '"[^"]*"' if script_type == 'cmd' else '"[^"]*"|\'[^\']*\''
+        alone = '""' if script_type == 'psh' else ''  # PowerShell prints a text that stands alone, the others run it
+        return all(command.strip() == alone or RE_PRINTS.fullmatch(command) for command in re.split('&&|;|\n', re.sub(quotes, '""', script)))
 
     @staticmethod
     def _in_own_shell(script, script_type, caller_type):

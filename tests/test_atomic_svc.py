@@ -547,7 +547,7 @@ class TestEveryAtomicTestOnDisk:
     """Checks what the import makes of every test in the Atomic Red Team repository of this Caldera."""
 
     AT_LEAST = 1614  # automated tests in the repository of August 2024; it only grows
-    AT_LEAST_WITH_PREREQS = 502  # those of them with a prereq that can be installed without a person
+    AT_LEAST_WITH_PREREQS = 468  # those of them with a prereq that can be installed without a person
     AT_LEAST_IN_POWERSHELL = 1960  # commands, cleanups and parts of a prereq
 
     @pytest.fixture
@@ -1169,7 +1169,7 @@ class TestPrereqFormater:
         and the command run, and in the folder of the agent."""
         if not shutil.which(name):
             pytest.skip(f'{name} is not installed')
-        installs = ['cd /\necho "it\'s $0"\nexit 3', 'echo not needed', 'no_such_program_here', 'echo last']
+        installs = ['cd /\necho "it\'s $0"\nexit 3', 'echo not needed | cat', 'no_such_program_here', 'echo last | cat']
         checks = ['cd /\nexit 1', 'if [ -d . ]; then exit 0; else exit 1; fi;', 'exit 1', 'test -f missing || exit 1']
         test = dict(name='test', executor=dict(name='sh', command='pwd\necho done'), dependency_executor_name=name,
                     dependencies=[dict(prereq_command=c, get_prereq_command=i) for c, i in zip(checks, installs)])
@@ -1209,13 +1209,24 @@ class TestPrereqFormater:
             command, _, payloads = await atomic_svc._prepare_executor(test, 'linux', EXECUTORS[name])
             assert payloads == ([] if command == 'the_command' else ['a']), (name, prereq_name)
 
-    async def test_a_file_written_with_echo_is_no_message(self, atomic_svc):
-        """An installation that only prints a text is left out, one that writes the text into a file is not."""
-        assert 'x.txt' in await atomic_svc._prereq_formater(self.CHECK, 'echo "a text" > x.txt', 'psh', 'cmd', 'the_command')
+    @pytest.mark.parametrize('executor, shell', LINKED)
+    async def test_an_installation_that_only_prints_a_text_is_left_out(self, atomic_svc, executor, shell):
+        """So is one whose check has no exit. Every other one is kept, also if it starts with a text."""
+        messages = dict(
+            psh=['Write-Host "install a; b > c"', 'write-host Join it, please; ', 'Write-Output \'x\'', '"Join it"', "Write-Host Prereq's are missing"],
+            cmd=["echo Sorry, can't connect to it, check: network, firewall", 'ECHO Run "a -b \'c\'" to do it', 'echo "a & b"'])
+        installs = dict(
+            psh=['Write-Host Loading; Invoke-It "x"', '"a" > x', '"a" | Set-Content x', '& "C:\\a b.exe"', 'write-host (Install-It)', 'Write-Hosts x', 'exit-it x'],
+            cmd=['"C:\\a b\\c.exe"', "echo can't wait && install 'x'", 'echo a & install', 'echo a >> x'],
+            sh=['"./a b"', 'echo "a"; install', 'echo a | tee x', "echo '#!/bin/sh' > x; echo 'b' >> x", 'echo "a" && install', 'echo a > "b c"'])
+        for message in ['', 'exit 1', 'echo ""', 'echo a text', 'echo "please write a > b"', *messages.get(shell, ['echo "a"; exit 1; ', "echo 'a; `b`'"])]:
+            with pytest.raises(ExtractionError):
+                await atomic_svc._prereq_formater(self.CHECK, message, shell, executor, 'the_command')
         with pytest.raises(ExtractionError):
-            await atomic_svc._prereq_formater(self.CHECK, 'echo "please write a > b"', 'psh', 'cmd', 'the_command')
-        with pytest.raises(ExtractionError):
-            await atomic_svc._prereq_formater(self.CHECK, '', 'psh', 'cmd', 'the_command')
+            await atomic_svc._prereq_formater('a check without an end', self.INSTALL, shell, executor, 'the_command')
+        for install in ['echo "a text" > x.txt', *installs.get(shell, installs['sh'])]:
+            command = await atomic_svc._prereq_formater(self.CHECK, install, shell, executor, 'the_command')
+            assert shells_of(command, executor) == (FORM[executor](1), [(shell, self.CHECK), (shell, install)])
 
     @pytest.mark.asyncio
     async def test_raises_on_echo_prereq(self, atomic_svc):
