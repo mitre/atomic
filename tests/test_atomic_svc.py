@@ -315,9 +315,11 @@ class TestHandleMultilineCommands:
         ('a (\n$b.c(\n1\n)\n)\n2', 'a ( $b.c( 1 ) ); 2'),
         ('a ($b `{\n+ 1\n)\n2', 'a ($b `{ + 1 ); 2'),
         ('a |\nb\n| c\n1', 'a | b | c; 1'),
+        ('a b,\nc\n1', 'a b, c; 1'),
         ('$a =\n1,\n2 +\n3\n4', '$a = 1, 2 + 3; 4'),
         ('a `\n-b `\n-c\n1', 'a -b -c; 1'),
         ('<# it\'s\n# one #>\n1 # don\'t\n2 # don\'t\n3', '1; 2; 3'),
+        ('$a = @{\nb=\n1\n"c"=\n2\n}\n$d.e +=\n3\n$f[0]=\n4\n5', '$a = @{ b= 1; "c"= 2; }; $d.e += 3; $f[0]= 4; 5'),
     ])
     def test_a_powershell_statement_on_several_lines_stays_whole(self, commands, want):
         """There is no ; inside of a statement, and one behind it."""
@@ -332,7 +334,9 @@ class TestHandleMultilineCommands:
 
     @pytest.mark.parametrize('line, following', [
         ('elsewhere', 'catchall'), ('if ($a) { 1 }', 'while ($b) { 2 }'), ('a 1', 'while ($b) { 2 }'), ('do { 1 } until ($a)', 'while ($b) { 2 }'),
-        ('$a++', '2'), ('a -Force', '2'), ('a -Brand', '2'), ('a *', '2'), ('a.', '2'), ('a "(" \'{\' `( `{', '2'), ('$a[0]', '[int]$b = 1'), ('a ${b}', '(c)')
+        ('$a++', '2'), ('a -Force', '2'), ('a -Brand', '2'), ('a *', '2'), ('a "(" \'{\' `( `{', '2'), ('$a[0]', '[int]$b = 1'), ('a ${b}', '(c)'),
+        ('a -b ZQ=', 'c d'), ('a -b ZQ==', 'c d'), ('a ======', '2'), ('$a = b $c=', '2'), ('if ($a) { b (c (d)) -f', '2'), ('a | b -Replace', '2'), ('return', '2'),
+        ('a {b} ZQ=', '2'), ('return a -b $c=', '2'), ('$a = b #{c} *', '2')
     ])
     def test_a_powershell_statement_ends_with_its_line(self, line, following):
         assert AtomicService._handle_multiline_commands(f'{line}\n{following}', 'psh') == f'{line}; {following}'
@@ -360,9 +364,26 @@ class TestHandleMultilineCommands:
         assert '\n' not in joined
         assert read_by_powershell(joined) == read_by_powershell(text)
 
-    @pytest.mark.parametrize('line', ['"b"', '(c)', '$d', '$e[0]', '${f}'])
+    WITH_A_DOT = ['"b"', '(c)', '$d', '$e[0]', '${f}', '$g.h']
+
+    @pytest.mark.parametrize('line', [*WITH_A_DOT, *(f'$z = {line}' for line in WITH_A_DOT), 'if ($z) { $a', '$z + $a', '$z.\nb(1)'])
     def test_a_name_follows_its_dot(self, line):
-        assert AtomicService._handle_multiline_commands(f'a\n{line}.\n  Length\n1', 'psh') == f'a; {line}.  Length; 1'
+        want = line.replace('\n', '')
+        assert AtomicService._handle_multiline_commands(f'a\n{line}.\n  Length\n1', 'psh') == f'a; {want}.  Length; 1'
+
+    @pytest.mark.parametrize('line', ['a', 'a b', 'cd .', *(f'a -b {line}' for line in WITH_A_DOT if '{' not in line), '$z = a (b $c)', 'a; b "c"', 'a | b "c"'])
+    def test_a_dot_behind_a_command_asks_for_no_name(self, line):
+        """There is a space behind the dot, as there was a line break: "a". ; b is no property of "a"."""
+        assert AtomicService._handle_multiline_commands(f'{line}.\nb', 'psh') == f'{line}. ; b'
+
+    @pytest.mark.parametrize('sign', string.punctuation)
+    def test_no_sign_at_the_end_of_a_command_takes_in_the_next_one(self, sign):
+        """The next line is a command of its own."""
+        goes_on = sign in '({,|`'
+        for argument in ('b', '"b"', "'b'", '$b', '$b.c', '$b[0]', '(b)', '-b', 'b ', '"b" ', '$b ', '(b (c)) '):
+            for line in (f'a {argument}{sign}', f'$z = a {argument}{sign}', f'if ($z) {{ a {argument}{sign}', f'z | a {argument}{sign}'):
+                joined = AtomicService._handle_multiline_commands(f'{line}\nthe_command 1', 'psh')
+                assert goes_on or re.search(r';\s*the_command 1$', joined), line
 
     @pytest.mark.parametrize('commands, want', [
         ('if false\nthen\n  echo 1\nelse\n  echo 2\nfi\necho 3', '2\n3\n'), ('if false; then echo 1; else\necho 2\nfi', '2\n'),

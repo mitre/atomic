@@ -24,8 +24,16 @@ RE_PSH_SINGLE_QUOTE = re.compile("(['\u2018\u2019\u201a\u201b])")  # all of them
 RE_PSH_TEXT = re.compile(r'''@(["'])[^\S\n]*(?=\n).*?\n\1@|"(?:`.|""|[^"`])*"|'(?:''|[^'])*'|<#.*?#>|(?<![^\s;])#(?!{)[^\n]*|`.''', re.DOTALL)
 RE_PSH_BRACKET = re.compile(r'`.|\bdo\s*{|[$@]?\(|[{})]', re.IGNORECASE)
 PSH_OPERATORS = 'and|or|xor|not|[ci]?(?:eq|ne|[gl][et]|(?:not)?(?:like|match|contains|in)|replace|split|join)'
-RE_PSH_GOES_ON = re.compile(r'(?:(?<!`)[({,|=]|\s\+|\s-(?:%s))\n|\n(?:[{|]|(?:else|elseif|catch|finally|until|param)\b)' % PSH_OPERATORS, re.IGNORECASE)
-RE_PSH_NAME_FOLLOWS = re.compile(r'(?:[\0)\]}]|\$[\w:]+)\.\n')
+PSH_KEYWORDS = r'if|else|elseif|do|while|until|for|foreach|switch|try|catch|finally|trap|param|function\s+[\w-]+'  # no statement ends behind them
+# The next ones look at a line of PowerShell without its comments and texts, the line break and the line behind it.
+# A command that ends with its line. A sign or a word such as -and at its end is only an argument.
+RE_PSH_COMMAND_ENDS = re.compile(r'(?:^|[;{|=])\s*(?:return\s+)?(?!(?:%s|return|throw|exit)\b|[\w-]+\s*=(?!=))[a-z_&.?%%]'
+                                 r'(?:{[^{}]*}|[^;{}|&()]|&(?!&)|\((?:[^()]|\([^()]*\))*\))*(?<![,&])\n(?![{|])' % PSH_KEYWORDS, re.IGNORECASE)
+# A statement that goes on
+RE_PSH_GOES_ON = re.compile(r'(?:(?<!`)[({,|]|(?:(?:^|[;{])\s*[\w-]+|[\s\0)\]}]|\$[\w:.]+)[-+*/%%]?=|\s\+|\s-(?:%s))\n|'
+                            r'\n(?:[{|]|(?:else|elseif|catch|finally|until|param)\b)' % PSH_OPERATORS, re.IGNORECASE)
+# An expression that ends with a . and goes on with a name
+RE_PSH_NAME_FOLLOWS = re.compile(r'(?:^|[;{=])\s*(?=[$(\[\0])(?:\${[^{}]*}|[^;{}|=])*(?:(?<=[\0)\]}])|\$[\w:.]+)\.\n')
 PSH_CODE = r'''"[^"]*"|'[^']*'|[^()"']'''  # inside of $( ), apart from more brackets
 RE_PSH_IN_TEXT = re.compile(r'(?P<code>\$\((?:%s|\((?:%s|\((?:%s)*\))*\))*\))|(?P<line>`?\n)|(?P<tick>`.)|(?P<quote>["\u201c\u201d\u201e])' % ((PSH_CODE,) * 3))
 RE_PRINTS = re.compile(r'\s*(?:(?:echo|write-host|write-output|exit)(?![\w-])[^<>|&(]*)?', re.IGNORECASE)  # a command that only prints a text
@@ -278,7 +286,8 @@ class AtomicService(BaseService):
         if executor == 'cmd':
             return ' && '.join(AtomicService._remove_dos_comment_lines(command_lines))
         else:
-            joined = AtomicService._concatenate_shell_commands(AtomicService._remove_shell_comments(command_lines, executor), executor)
+            command_lines = AtomicService._remove_shell_comments(command_lines, executor)
+            joined = AtomicService._concatenate_shell_commands(command_lines, executor)
             return re.sub('\0([0-9]+)\0', lambda match: texts[int(match[1])], joined)
 
     @staticmethod
@@ -337,11 +346,19 @@ class AtomicService(BaseService):
                     opened.append(bracket.lower())
             start = 'do ' if re.search(r'\bdo\s*$', line, re.IGNORECASE) else ''
             pair = f'{line.rstrip()}\n{following.lstrip()}'
+            if separators[-1:] == ['']:
+                pair = f'$_.{pair}'  # the line starts with the name that the . before it asks for
             ends_loop = closed.startswith('do') and re.search(r'}\nwhile\b', pair, re.IGNORECASE)
-            if opened[-1:] == ['('] or ends_loop or RE_PSH_GOES_ON.search(pair):
+            if opened[-1:] == ['('] or ends_loop:
                 separators.append(' ')
+            elif RE_PSH_COMMAND_ENDS.search(pair):
+                separators.append(' ; ' if line.rstrip().endswith('.') else '; ')  # PowerShell reads ".; as a . without its name
+            elif RE_PSH_GOES_ON.search(pair):
+                separators.append(' ')
+            elif RE_PSH_NAME_FOLLOWS.search(pair):
+                separators.append('')
             else:
-                separators.append('' if RE_PSH_NAME_FOLLOWS.search(pair) else '; ')
+                separators.append('; ')
         return separators
 
     @staticmethod
