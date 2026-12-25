@@ -75,25 +75,28 @@ After clicking yes, it will then take some time for the abilities to complete re
 - The prerequisites of an ART test run on the agent, in front of the command of the ability: each check, and the installation if the check fails. This can download and install programs. A prerequisite is left out if its installation only prints a text, if its check has no `exit`, or if it cannot be started from the shell of the command (the log then has a warning).
 - ART tests are not full adversary attack chains/ emulations.
 - Some ART tests are incomplete.
-- The files of the Atomic Red Team repository that a test names are payloads of the ability. A folder brings all its files, and a test that names a folder with more than 50 files is left out, with a warning in the log.
+- The files of the Atomic Red Team repository that a test names are payloads of the ability. A folder brings all its files, and a test that names a folder with more than 50 files is left out, with a warning in the log. A file that cannot be read, or a link that leads out of the repository, is not sent; the log has a warning.
+- A test that cannot be read is left out, and the log has a warning with its name. The log also has a warning if a test names a file of the repository in a way that the plugin does not understand. The file is then not a payload.
 - A value for a variable is escaped by Caldera for the shell of the ability. In a text in quotes, or in a prerequisite that runs in another shell, a value with spaces or quotes can arrive changed.
 
 ## Files on the target:
 
-`PathToAtomicsFolder` is a folder that no target has. The plugin writes a real one instead:
+`PathToAtomicsFolder` is a folder that no target has, and so is the folder where Atomic Red Team installs itself (`C:\AtomicRedTeam`, `~/AtomicRedTeam` or `/tmp/AtomicRedTeam`). The plugin writes a real one instead:
 
 | | Windows | Linux, macOS |
 |---|---|---|
 | Files of the ability, in the order of the repository | `C:\caldera-<paw>\<start of the ability id>` | `/tmp/caldera-<paw>/<start of the ability id>` |
 | `ExternalPayloads`: what prerequisites download, for all abilities of the agent | `C:\caldera-<paw>\ExternalPayloads` | `/tmp/caldera-<paw>/ExternalPayloads` |
 
-The ability copies its payloads there before anything else, and its cleanup removes its own folder. `ExternalPayloads` stays, so that nothing is downloaded twice; delete it when you are done. The user of the agent needs the right to write there.
+The ability copies its payloads there before anything else, and its cleanup removes its own folder. In cmd and PowerShell the folder stays if the cleanup of the test itself ends early with `exit`. `ExternalPayloads` stays, so that nothing is downloaded twice; delete it when you are done. The user of the agent needs the right to write there.
 
 ## Values that you have to give:
 
-Some tests come with a value that is only an example, such as `/path/to/script`, `target.example.com` or `DOMAIN\user`, or with none. Such a value is a variable of the ability, for example `#{atomic.T1105.remote_host}`. The description of the ability lists its variables under "Needs a value for", with the example of the test. Add a fact with the same name (`atomic.T1105.remote_host`) and your value to the fact source of the operation. Without a value the ability does not run. A default that works as it is, such as a file in `/tmp`, stays filled in.
+Some tests come with a value that is only an example, such as `/path/to/script`, `target.example.com` or `DOMAIN\user`, or with none. Such a value is a variable of the ability, for example `#{atomic.T1105.remote_host}`. The description of the ability lists its variables under "Needs a value for", with the example of the test. Add a fact with the same name (`atomic.T1105.remote_host`) and your value to the fact source of the operation. Without a value the ability does not run. Give the value before the operation starts: once the planner has no more steps, a new value does not start the ability any more. A default that works as it is, such as a file in `/tmp`, stays filled in.
 
-Tests of one technique share a variable if they have the same input with the same example. If the example differs, the name ends with a number.
+Tests of one technique share a variable if they have the same input with the same example. For a password, the account and the computer of the test must also be the same. Otherwise the name ends with a number.
+
+The numbers follow the order of the tests in the repository. After an import of a newer version, a number can belong to another test: compare the descriptions with your facts before you use them again.
 
 ## Import the tests again:
 
