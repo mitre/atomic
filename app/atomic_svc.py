@@ -12,6 +12,7 @@ from subprocess import DEVNULL, PIPE, CalledProcessError, run
 
 from app.utility.base_world import BaseWorld
 from app.utility.base_service import BaseService
+from plugins.atomic.app.atomic_library import LibraryError, LibraryOnTarget
 
 PLATFORMS = dict(windows='windows', macos='darwin', linux='linux')
 EXECUTORS = dict(command_prompt='cmd', sh='sh', powershell='psh', bash='sh')
@@ -44,6 +45,7 @@ RE_PSH_IN_TEXT = re.compile(r'(?P<code>\$\((?:%s|\((?:%s|\((?:%s)*\))*\))*\))|(?
 RE_PRINTS = re.compile(r'\s*(?:(?:echo|write-host|write-output|exit)(?![\w-])[^<>|&(]*)?', re.IGNORECASE)  # a command that only prints a text
 RE_VARIABLE = re.compile('(#{(.*?)})', re.DOTALL)
 PREFIX_HASH_LEN = 6
+FOLDER_ID_LEN = 8
 
 
 class ExtractionError(Exception):
@@ -166,6 +168,9 @@ class AtomicService(BaseService):
                     try:
                         if await self._save_ability(entries, test):
                             at_ingested += 1
+                    except LibraryError as e:
+                        self.log.warning(f'Leaving out "{test["name"]}" of {entries["attack_technique"]}: {e}')
+                        errors += 1
                     except Exception as e:
                         self.log.debug(e)
                         errors += 1
@@ -226,51 +231,28 @@ class AtomicService(BaseService):
         shutil.copyfile(attachment_path, os.path.join(self.payloads_dir, payload_name), follow_symlinks=False)
         return payload_name
 
+    def _library_for(self, test, platform):
+        """Return the library as an ability finds it on its target. Each ability has a folder of its own there."""
+        name = (test.get('ability_id') or self._ability_id(test))[:FOLDER_ID_LEN]
+        return LibraryOnTarget(os.path.join(self.repo_dir, 'atomics'), platform, name)
+
     @staticmethod
-    def _normalize_path(path, platform):
-        if platform == PLATFORMS['windows']:
-            return path.replace('\\', '/')
-        return path
+    def _ability_id(test):
+        return hashlib.md5(json.dumps(test).encode(), usedforsecurity=False).hexdigest()
 
-    def _catch_path_to_atomics_folder(self, string_to_analyse, platform):
-        """
-        Catch a path to the atomics/ folder in the `string_to_analyse` variable,
-        and handle it in the best way possible. If needed, will import a payload.
-        """
-        regex = re.compile(r'\$?PathToAtomicsFolder((?:/[^/ \n]+)+|(?:\\[^\\ \n]+)+)')
-        payloads = []
-        if regex.search(string_to_analyse):
-            fullpath, path = regex.search(string_to_analyse).group(0, 1)
-            path = self._normalize_path(path, platform)
-
-            # take path from index 1, as it starts with /
-            path = os.path.join(self.repo_dir, 'atomics', path[1:])
-
-            if os.path.isfile(path):
-                payload_name = self._handle_attachment(path)
-                payloads.append(payload_name)
-                string_to_analyse = string_to_analyse.replace(fullpath, payload_name)
-
-        return string_to_analyse, payloads
-
-    def _use_default_inputs(self, test, platform, string_to_analyse):
+    @staticmethod
+    def _use_default_inputs(test, string_to_analyse):
         """
         Look if variables are used in `string_to_analyse`, and if any variable was given
         a default value, use it. Any other variable stays as it is, for Caldera to fill in.
         """
-
-        payloads = []
         defaults = test.get('input_arguments') or dict()
         for _ in defaults:  # a default can name another input, so look again, at most once for each input
             for full_var_str, varname in dict.fromkeys(RE_VARIABLE.findall(string_to_analyse)):
                 default_var = (defaults.get(varname) or dict()).get('default')
-
                 if default_var is not None:
-                    default_var, new_payloads = self._catch_path_to_atomics_folder(str(default_var), platform)
-                    payloads.extend(new_payloads)
-                    string_to_analyse = string_to_analyse.replace(full_var_str, default_var)
-
-        return string_to_analyse, payloads
+                    string_to_analyse = string_to_analyse.replace(full_var_str, str(default_var))
+        return string_to_analyse
 
     @staticmethod
     def _handle_multiline_commands(cmd, executor):
@@ -441,52 +423,54 @@ class AtomicService(BaseService):
     async def _prepare_cmd(self, test, platform, executor, cmd):
         """
         Handle a command or a cleanup (both are formatted the same way), given in `cmd`.
-        Return the cmd formatted as needed and payloads we need to take into account.
+        Return the cmd formatted as needed and the paths of the library that it names.
         """
-        payloads = []
-        cmd, new_payloads = self._use_default_inputs(test, platform, cmd)
-        payloads.extend(new_payloads)
-        cmd, new_payloads = self._catch_path_to_atomics_folder(cmd, platform)
-        payloads.extend(new_payloads)
+        cmd, paths = self._library_for(test, platform).place_paths(self._use_default_inputs(test, cmd))
         try:
             cmd = self._handle_multiline_commands(cmd, executor)
         except ExtractionError:
             self.log.warning(f'Unable to tell where each PowerShell statement of "{test["name"]}" ends. Defaulting to a ; behind '
                              f'each line - this may cause the produced ability to behave unexpectedly.')
             cmd = self._concatenate_shell_commands(self._remove_shell_comments(cmd.strip().split('\n'), executor))
-        return cmd, payloads
+        return cmd, paths
 
     async def _prepare_executor(self, test, platform, executor):
         """
         Prepare the command and cleanup, and return them with the needed payloads.
         """
-        command, payloads = await self._prepare_cmd(test, platform, executor, test['executor']['command'])
+        command, paths = await self._prepare_cmd(test, platform, executor, test['executor']['command'])
         prereq_name = test.get('dependency_executor_name') or test['executor']['name']
         prereq_type = EXECUTORS.get(prereq_name, 'unknown')
         prereq_shell = prereq_name if prereq_name in OWN_SHELL else prereq_type  # sh and bash are two shells
         for dependence in reversed(test.get('dependencies') or []):  # each goes in front, so the first one runs first
-            prereq_test, payloads_test = await self._prepare_cmd(test, platform, prereq_type,
-                                                                 dependence.get('prereq_command') or '')
-            prereq, payloads_prereq = await self._prepare_cmd(test, platform, prereq_type,
-                                                              dependence.get('get_prereq_command') or '')
+            prereq_test, paths_test = await self._prepare_cmd(test, platform, prereq_type,
+                                                              dependence.get('prereq_command') or '')
+            prereq, paths_prereq = await self._prepare_cmd(test, platform, prereq_type,
+                                                           dependence.get('get_prereq_command') or '')
             try:
                 with_prereq = await self._prereq_formater(prereq_test, prereq, prereq_shell, executor, command)
                 if with_prereq != command:
-                    payloads.extend(payloads_test + payloads_prereq)
+                    paths.extend(paths_test + paths_prereq)
                 command = with_prereq
             except ExtractionError:
                 self.log.debug(f'Skipping pre-req for "{test["name"]}"')
-        cleanup, payloads_cleanup = await self._prepare_cmd(test, platform, executor,
-                                                            test['executor'].get('cleanup_command') or '')
-        payloads.extend(payloads_cleanup)
+        cleanup, paths_cleanup = await self._prepare_cmd(test, platform, executor,
+                                                         test['executor'].get('cleanup_command') or '')
+        paths.extend(paths_cleanup)
 
-        return command, cleanup, list(dict.fromkeys(payloads))
+        library = self._library_for(test, platform)
+        payloads = {file: self._handle_attachment(os.path.join(library.atomics_dir, file)) for file in library.files_of(paths)}
+        command = library.set_up(paths, payloads, executor) + command
+        cleanup = library.take_away(paths, cleanup, executor)
+
+        return command, cleanup, list(dict.fromkeys(payloads.values()))
 
     async def _save_ability(self, entries, test):
         """
         Return True if an ability was saved.
         """
-        ability_id = hashlib.md5(json.dumps(test).encode(), usedforsecurity=False).hexdigest()
+        ability_id = self._ability_id(test)
+        test = dict(test, ability_id=ability_id)
 
         tactics_li = self.technique_to_tactics.get(entries['attack_technique'], ['redcanary-unknown'])
         tactic = 'multiple' if len(tactics_li) > 1 else tactics_li[0]

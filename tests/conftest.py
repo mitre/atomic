@@ -4,6 +4,7 @@ import sys
 import types
 import logging
 import pytest
+import yaml
 from unittest.mock import MagicMock, AsyncMock, patch
 from collections import defaultdict
 
@@ -59,7 +60,8 @@ class BaseWorld:
 
     @staticmethod
     def strip_yml(path):
-        return []
+        with open(path, encoding='utf-8') as file:
+            return list(yaml.safe_load_all(file))
 
 
 _base_world_mod.BaseWorld = BaseWorld

@@ -15,6 +15,7 @@ from collections import defaultdict
 from unittest.mock import patch, MagicMock, AsyncMock, mock_open
 
 from app.atomic_svc import AtomicService, ExtractionError, PLATFORMS, EXECUTORS, LINKS, OWN_SHELL, RE_VARIABLE, PREFIX_HASH_LEN
+from plugins.atomic.app.atomic_library import LibraryOnTarget
 
 
 DUMMY_PAYLOAD_PATH = '/tmp/dummyatomicpayload'
@@ -84,35 +85,6 @@ class TestAtomicSvcConfig:
 
     def test_processing_debug_default_false(self, atomic_svc):
         assert atomic_svc.processing_debug is False
-
-
-# ============================================================================
-# Path normalization
-# ============================================================================
-
-class TestNormalizePath:
-    def test_normalize_windows_path(self):
-        assert AtomicService._normalize_path('windows\\test\\path', 'windows') == 'windows/test/path'
-
-    def test_normalize_posix_path(self):
-        assert AtomicService._normalize_path('linux/test/path', 'linux') == 'linux/test/path'
-
-    def test_normalize_darwin_path(self):
-        assert AtomicService._normalize_path('macos/test/path', 'darwin') == 'macos/test/path'
-
-    def test_normalize_windows_no_backslash(self):
-        assert AtomicService._normalize_path('already/forward', 'windows') == 'already/forward'
-
-    def test_normalize_empty_string(self):
-        assert AtomicService._normalize_path('', 'windows') == ''
-        assert AtomicService._normalize_path('', 'linux') == ''
-
-    def test_normalize_nested_backslashes(self):
-        assert AtomicService._normalize_path('a\\b\\c\\d', 'windows') == 'a/b/c/d'
-
-    def test_normalize_linux_preserves_backslashes(self):
-        # On linux, backslashes are NOT replaced
-        assert AtomicService._normalize_path('path\\with\\backslash', 'linux') == 'path\\with\\backslash'
 
 
 # ============================================================================
@@ -532,36 +504,24 @@ class TestRemoveShellComments:
 
 class TestUseDefaultInputs:
     def test_use_default_inputs(self, atomic_svc, atomic_test):
-        platform = 'windows'
         string_to_analyze = '#{recon_commands} -a'
         test = atomic_test
         test['input_arguments']['recon_commands']['default'] = \
             'PathToAtomicsFolder\\T1016\\src\\nonexistent-qakbot.bat'
-        got = atomic_svc._use_default_inputs(test=test,
-                                             platform=platform,
-                                             string_to_analyse=string_to_analyze)
-        assert got[0] == 'PathToAtomicsFolder\\T1016\\src\\nonexistent-qakbot.bat -a'
-        assert got[1] == []
+        got = atomic_svc._use_default_inputs(test, string_to_analyze)
+        assert got == 'PathToAtomicsFolder\\T1016\\src\\nonexistent-qakbot.bat -a'
 
     def test_use_default_inputs_empty_string(self, atomic_svc, atomic_test):
-        platform = 'windows'
         string_to_analyze = ''
-        got = atomic_svc._use_default_inputs(test=atomic_test,
-                                             platform=platform,
-                                             string_to_analyse=string_to_analyze)
-        assert got[0] == ''
-        assert got[1] == []
+        got = atomic_svc._use_default_inputs(atomic_test, string_to_analyze)
+        assert got == ''
 
     def test_use_default_inputs_nil_valued(self, atomic_svc, atomic_test):
-        platform = 'windows'
         string_to_analyze = '#{recon_commands}'
         test = atomic_test
         test['input_arguments']['recon_commands']['default'] = ''
-        got = atomic_svc._use_default_inputs(test=test,
-                                             platform=platform,
-                                             string_to_analyse=string_to_analyze)
-        assert got[0] == ''
-        assert got[1] == []
+        got = atomic_svc._use_default_inputs(test, string_to_analyze)
+        assert got == ''
 
     def test_use_default_inputs_multiple_variables(self, atomic_svc):
         test = {
@@ -571,21 +531,17 @@ class TestUseDefaultInputs:
             },
             'executor': {'command': '#{var_a} #{var_b}', 'name': 'sh'}
         }
-        got = atomic_svc._use_default_inputs(test=test, platform='linux',
-                                             string_to_analyse='#{var_a} and #{var_b}')
-        assert got[0] == 'ALPHA and BETA'
+        got = atomic_svc._use_default_inputs(test, '#{var_a} and #{var_b}')
+        assert got == 'ALPHA and BETA'
 
     def test_use_default_inputs_no_variables(self, atomic_svc, atomic_test):
-        got = atomic_svc._use_default_inputs(test=atomic_test, platform='linux',
-                                             string_to_analyse='plain command')
-        assert got[0] == 'plain command'
-        assert got[1] == []
+        got = atomic_svc._use_default_inputs(atomic_test, 'plain command')
+        assert got == 'plain command'
 
     def test_use_default_inputs_reserved_parameter(self, atomic_svc, atomic_test):
         """A variable that the test does not declare, such as #{server} or #{paw}, is left for Caldera to fill in."""
-        got = atomic_svc._use_default_inputs(test=atomic_test, platform='linux',
-                                             string_to_analyse='curl #{server}/file')
-        assert got[0] == 'curl #{server}/file'
+        got = atomic_svc._use_default_inputs(atomic_test, 'curl #{server}/file')
+        assert got == 'curl #{server}/file'
 
     def test_use_default_inputs_integer_default(self, atomic_svc):
         """Default value that is an integer should be converted to string."""
@@ -595,9 +551,8 @@ class TestUseDefaultInputs:
             },
             'executor': {'command': 'nc -l #{port}', 'name': 'sh'}
         }
-        got = atomic_svc._use_default_inputs(test=test, platform='linux',
-                                             string_to_analyse='nc -l #{port}')
-        assert got[0] == 'nc -l 8080'
+        got = atomic_svc._use_default_inputs(test, 'nc -l #{port}')
+        assert got == 'nc -l 8080'
 
     @pytest.mark.parametrize('command, expected', [
         ('net localgroup #{user} /add', 'net localgroup alice /add'),
@@ -613,7 +568,7 @@ class TestUseDefaultInputs:
         test = {'input_arguments': {'user': {'default': 'alice'}, 'group': {'default': 'Domain Admins'},
                                     'password': {'default': None}, 'file': {'default': 'C:\\#{user}.txt'},
                                     'itself': {'default': '#{itself}'}}}
-        assert atomic_svc._use_default_inputs(test, 'windows', command) == (expected, [])
+        assert atomic_svc._use_default_inputs(test, command) == expected
 
 
 class TestEveryAtomicTestOnDisk:
@@ -686,8 +641,9 @@ class TestEveryAtomicTestOnDisk:
         assert found >= self.AT_LEAST_IN_POWERSHELL
         assert wrong == []
 
-    async def test_a_command_starts_with_the_prereqs_of_its_test(self, atomic_svc, tests_on_disk):
+    async def test_a_command_starts_with_the_prereqs_of_its_test(self, atomic_svc, tests_on_disk, monkeypatch):
         """Every test can be imported. Its shells get the text of each prereq whole and in the order of the file, then its command runs."""
+        monkeypatch.setattr(LibraryOnTarget, 'set_up', lambda *_: '')  # stands in front of the prereqs, see test_atomic_library.py
         with_prereqs, wrong = 0, []
         for file, test in tests_on_disk:
             test = copy.deepcopy(test)
@@ -711,30 +667,6 @@ class TestEveryAtomicTestOnDisk:
             with_prereqs += command != 'the_command'
         assert with_prereqs >= self.AT_LEAST_WITH_PREREQS
         assert wrong == []
-
-
-# ============================================================================
-# catch_path_to_atomics_folder
-# ============================================================================
-
-class TestCatchPathToAtomicsFolder:
-    def test_no_path_in_string(self, atomic_svc):
-        result, payloads = atomic_svc._catch_path_to_atomics_folder('no path here', 'linux')
-        assert result == 'no path here'
-        assert payloads == []
-
-    def test_path_with_nonexistent_file(self, atomic_svc):
-        cmd = '$PathToAtomicsFolder/T1234/src/nonexistent.sh'
-        result, payloads = atomic_svc._catch_path_to_atomics_folder(cmd, 'linux')
-        # Since the file doesn't exist, it should remain unchanged
-        assert result == cmd
-        assert payloads == []
-
-    def test_path_with_backslash_windows(self, atomic_svc):
-        cmd = 'PathToAtomicsFolder\\T1234\\src\\nonexistent.bat'
-        result, payloads = atomic_svc._catch_path_to_atomics_folder(cmd, 'windows')
-        # File doesn't exist, so no replacement
-        assert payloads == []
 
 
 # ============================================================================
