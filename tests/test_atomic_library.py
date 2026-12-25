@@ -10,6 +10,7 @@ import pytest
 import yaml
 from collections import defaultdict
 
+from app.atomic_inputs import COMPUTER, SECRET
 from app.atomic_library import MAX_FILES
 from app.atomic_svc import EXECUTORS, RE_VARIABLE
 
@@ -168,7 +169,8 @@ class TestLibraryPaths:
                  '$(PathToAtomicsFolder)', '%PathToAtomicsFolder%', 'pathtoatomicsfolder', 'PathToAtomicsFolder/../atomics', '$($env:PathToAtomicsFolder)',
                  '!PathToAtomicsFolder!', '${PathToAtomicsFolder:-${HOME}/x}', '/tmp/AtomicRedTeam/atomics', '$HOME/AtomicRedTeam/atomics', '~/AtomicRedTeam/atomics',
                  '${HOME}/AtomicRedTeam/atomics',
-                 '/home/me/AtomicRedTeam/atomics', '$home\\AtomicRedTeam\\atomics', 'C:/AtomicRedTeam/atomics', '%UserProfile%/AtomicRedTeam/atomics']
+                 '/home/me/AtomicRedTeam/atomics', '$home\\AtomicRedTeam\\atomics', 'C:/AtomicRedTeam/atomics', '%UserProfile%/AtomicRedTeam/atomics',
+                 '/Users/me/AtomicRedTeam/atomics', '%SystemDrive%/AtomicRedTeam/atomics']
 
     @pytest.mark.parametrize('spelling', SPELLINGS)
     async def test_each_spelling_of_the_folder(self, convert, spelling):
@@ -249,9 +251,11 @@ class TestLibraryPaths:
         folder = library / 'atomics' / 'T1234' / 'links'
         folder.mkdir()
         (tmp_path / 'secret').write_text('of the server')
-        for name, goal in (('nowhere', 'nothing'), ('outside', tmp_path / 'secret'), ('inside', '../src/a.sh'), ('out', tmp_path)):
+        (library / 'atomics-other').mkdir()
+        (library / 'atomics-other' / 'x').write_text('beside the library')
+        for name, goal in (('nowhere', 'nothing'), ('outside', tmp_path / 'secret'), ('inside', '../src/a.sh'), ('out', tmp_path), ('beside', '../../../atomics-other/x')):
             (folder / name).symlink_to(goal)
-        for text in ('links', 'links/*', 'links/outside', 'links/nowhere', 'links/out/secret'):
+        for text in ('links', 'links/*', 'links/outside', 'links/nowhere', 'links/out/secret', 'links/beside'):
             caplog.clear()
             ability, = await convert(make_test('the_test', f'ls PathToAtomicsFolder/T1234/{text}'))
             assert [name[7:] for *_, payloads in parts_of(ability) for name in payloads] == ['inside'] * (text in ('links', 'links/*'))
@@ -297,6 +301,7 @@ class TestLibraryPaths:
     @pytest.mark.parametrize('shell, cleanup, expected', [
         ('sh', 'find /tmp/x -exec ls {} \\;', 'find /tmp/x -exec ls {} \\;; '), ('sh', 'ls;', 'ls; '), ('sh', 'ls &', 'ls & '), ('sh', '', ''),
         ('sh', 'test -f x || exit 0\nls', '( test -f x || exit 0; ls ); '), ('command_prompt', 'if exist x del x', '( if exist x del x ) & '),
+        ('command_prompt', 'IF exist x del x', '( IF exist x del x ) & '),
         ('command_prompt', 'dir\n@for %a in (1 2) do del %a', '( dir && @for %a in (1 2) do del %a ) & '), ('command_prompt', 'del if.txt', 'del if.txt & '),
         ('powershell', 'ls;', 'ls; ')
     ])
@@ -310,6 +315,15 @@ class TestLibraryPaths:
         ability, = await convert(make_test('a', f'make PathToAtomicsFolder/{path}'))
         (_, _, command, _, _), = parts_of(ability)
         assert re.match(r"mkdir -p '/tmp/caldera-#{paw}/\w{8}/?([^']*)'; make", command)[1] == folder
+
+    async def test_two_folders_whose_names_start_the_same_are_both_made(self, convert):
+        ability, = await convert(make_test('a', 'make PathToAtomicsFolder/T1234/new/x PathToAtomicsFolder/T1234/new2/x'))
+        assert re.match(r"mkdir -p '[^']*/T1234/new' '[^']*/T1234/new2'; ", next(parts_of(ability))[2])
+
+    @pytest.mark.parametrize('shell, check', [('sh', 'test -f x'), ('command_prompt', 'dir x || exit 1')])
+    async def test_a_prerequisite_that_is_left_out_brings_no_files(self, convert, shell, check):
+        ability, = await convert(make_test('a', 'ls', dependency_executor_name=shell, dependencies=[prereq(check, 'run PathToAtomicsFolder/T1234/src/a.sh')]))
+        assert next(parts_of(ability))[2:] == ('ls', '', [])
 
     async def test_a_program_of_the_library_can_be_started(self, convert, library):
         (library / 'atomics' / 'T1234' / 'src' / 'a.sh').chmod(0o755)
@@ -420,7 +434,8 @@ class TestMadeUpInputs:
         ('url', 'http://198.51.100.7/x'), ('ip', '203.0.113.9'), ('host', 'victim-host:8080'), ('share', '\\\\computer\\share'), ('site', 'www.example.org'),
         ('host', 'server1.local'), ('host', 'server1.lan'), ('host', 'server1.corp'), ('host', 'server1.internal'), ('ip', '10.20.30.40'),
         ('ip', '172.16.0.5'), ('ip', '172.31.9.9'), ('ip', '192.168.7.7'), ('mail', 'someone@here.test'), ('url', 'http://here.invalid/x'),
-        ('file', '~/path/to/x'), ('file', 'C:\\\\path\\\\to\\\\x'), ('object', dict(description='The user account to change', default='first.family'))
+        ('file', '~/path/to/x'), ('file', 'C:\\\\path\\\\to\\\\x'), ('object', dict(description='The user account to change', default='first.family')),
+        ('volume', 'vol-0123456789abcdef0'), ('instance', 'i-1234567890abcdef0'), ('host', 'victim-host ')
     ])
     async def test_an_example_is_a_variable(self, convert, name, value):
         ability, = await convert(make_test('a', f'use #{{{name}}}', inputs={name: value}, cleanup=f'undo #{{{name}}}'))
@@ -446,13 +461,19 @@ class TestMadeUpInputs:
         assert ability['description'] == 'What it does' and problems_of(ability) == []
 
     async def test_the_description_can_tell_that_a_value_is_missing(self, convert):
-        asks, target, plain = await convert(*(make_test(name, 'use #{target}', inputs=dict(target=dict(description=text, default='abc'))) for name, text in (
-            ('asks', 'You will need to set this'), ('target', 'The computer to look at'), ('plain', 'The process to look at'))))
-        assert ['#{atomic.' in next(parts_of(ability))[2] for ability in (asks, target, plain)] == [True, True, False]
+        texts = {'You will need to set this': True, 'You need to set this': True, 'A valid password to authenticate with': True, 'The computer to look at': True,
+                 'The process to look at': False}
+        abilities = await convert(*(make_test(text, 'use #{target}', inputs=dict(target=dict(description=text, default='abc'))) for text in texts))
+        assert {ability['name']: '#{atomic.' in next(parts_of(ability))[2] for ability in abilities} == texts
+
+    async def test_a_description_on_several_lines_is_written_on_one(self, convert):
+        ability, = await convert(make_test('a', 'use #{user}', inputs=dict(user=dict(description='The user\n  of the\ndomain\n', default='DOMAIN\\user'))))
+        assert ability['description'].endswith('\n- atomic.T1234.user: The user of the domain (example: DOMAIN\\user)')
 
     async def test_a_domain_that_answers_stays_in_a_web_request(self, convert):
-        web, other = await convert(*(make_test(name, f'{name} #{{site}}', inputs=dict(site='example.com')) for name in ('curl', 'ssh')))
-        assert [next(parts_of(ability))[2] for ability in (web, other)] == ['curl example.com', 'ssh #{atomic.T1234.site}']
+        *web, other = await convert(*(make_test(name, f'{name} #{{site}}', inputs=dict(site='example.com')) for name in (
+            'curl', 'wget', 'iwr', 'Invoke-WebRequest', 'Invoke-RestMethod', 'ssh')))
+        assert [next(parts_of(ability))[2].partition(' ')[2] for ability in web] == ['example.com'] * 5 and next(parts_of(other))[2] == 'ssh #{atomic.T1234.site}'
 
     async def test_an_account_that_every_computer_has_stays(self, convert):
         root, art = await convert(*(make_test(user, 'ssh #{user}@#{host}', inputs=dict(user=user, host='victim-host')) for user in ('root', 'art')))
@@ -469,7 +490,7 @@ class TestMadeUpInputs:
 
     @pytest.mark.parametrize('text', ['Optional arguments', 'Additional arguments', 'Allows defining arguments', 'Arguments that might be required'])
     async def test_an_input_that_is_not_needed_is_left_empty(self, convert, text):
-        ability, = await convert(make_test('a', 'tool #{args} -v', inputs=dict(args=dict(description=text, default=None))))
+        ability, = await convert(make_test('a', 'tool #{args}#{more} -v', inputs=dict(args=dict(description=text, default=None), more=dict(description=text))))
         assert [command for _, _, command, _, _ in parts_of(ability)] == ['tool  -v']
 
     async def test_what_belongs_to_a_made_up_account_goes_with_it(self, convert):
@@ -480,6 +501,20 @@ class TestMadeUpInputs:
             make_test('new', 'add #{host} #{password}', inputs=dict(inputs, password=dict(description='Password of the created user', default='P@ssw0rd1'))))
         assert [command for ability in (there, here, new) for _, _, command, _, _ in parts_of(ability)] == [
             'login #{atomic.T1234.user}@#{atomic.T1234.host} #{atomic.T1234.password}', 'login art P@ssw0rd1', 'add #{atomic.T1234.host} P@ssw0rd1']
+
+    WORDS = dict(computer=(COMPUTER, 'host hostname computer machine server dc controller ip address target node'),
+                 secret=(SECRET, 'password pass passwd pwd hash ntlm secret credential credentials'))
+
+    @pytest.mark.parametrize('kind, word', [(kind, word) for kind, (_, words) in WORDS.items() for word in words.split()])
+    async def test_a_word_tells_what_an_input_is(self, convert, kind, word):
+        """A name for a computer is made up, and so is a password for that computer."""
+        inputs = {word: dict(description='The computer', default='lab1')} if kind == 'computer' else {word: '0123456789abcdef0123456789abcdef', 'host': 'lab1'}
+        for name in (word, f'the_{word}', f'The{word.title()}'):
+            ability, = await convert(make_test('a', f'use #{{{name}}} #{{host}}', inputs={name if key == word else key: value for key, value in inputs.items()}))
+            assert next(parts_of(ability))[2].startswith(f'use #{{atomic.T1234.{name}}} ')
+
+    def test_every_word_is_looked_at(self):
+        assert {kind: set(words.split()) for kind, (_, words) in self.WORDS.items()} == {kind: known for kind, (known, _) in self.WORDS.items()}
 
     async def test_an_example_in_another_value_is_replaced_there(self, convert):
         inputs = {'project-id': 'some-project-1', 'mail': 'art-account@some-project-1.iam.cloud', 'file': '/tmp/some-project-1'}
@@ -545,8 +580,9 @@ class TestMadeUpInputs:
         assert command.count('#{atomic.T1234.path_to_x}') == 3 and problems_of(ability) == []
 
     async def test_a_private_address_stays_in_a_scan(self, convert):
-        scan, other = await convert(*(make_test(name, 'use #{host}', inputs=dict(host='192.168.1.1')) for name in ('Scan the ports', 'other')))
-        assert [next(parts_of(ability))[2] for ability in (scan, other)] == ['use 192.168.1.1', 'use #{atomic.T1234.host}']
+        scan, told, other = await convert(*(make_test(name, 'use #{host}', inputs=dict(host=dict(description=text, default='192.168.1.1')))
+                                            for name, text in (('Scan the ports', 'x'), ('told', 'Where to scan'), ('other', 'x'))))
+        assert [next(parts_of(ability))[2] for ability in (scan, told, other)] == ['use 192.168.1.1'] * 2 + ['use #{atomic.T1234.host}']
 
     async def test_a_variable_has_no_sign_with_a_meaning_for_core(self, convert):
         """Core reads what stands in [ ] as a limit."""

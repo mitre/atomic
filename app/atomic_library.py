@@ -96,7 +96,7 @@ class LibraryOnTarget:
             if len(found) > MAX_FILES:
                 raise ConversionError(f'the folder {path} of the library has {len(found)} files, and at most {MAX_FILES} can be sent')
             files += [os.path.relpath(file, self.atomics_dir).replace(os.sep, '/') for file in filter(self._can_send, found)]
-        return list(dict.fromkeys(files))
+        return files
 
     def set_up(self, paths: list[tuple[str, bool]], payloads: dict[str, str], executor: str) -> str:
         """

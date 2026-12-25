@@ -2,7 +2,8 @@
 import re
 
 RE_VARIABLE = re.compile('(#{(.*?)})', re.DOTALL)
-# Caldera takes a variable and a later ]} on its line for a limit such as #{x[filters(max=3)]}. If it is none, the planning of the whole operation fails
+# Caldera takes a variable and a later ]} on its line for a limit such as #{x[filters(max=3)]}. If it is none, the planning of the whole operation fails.
+# The rule of core is BasePlanningService.re_limited. The paw is left out here, because core fills it in before it looks for limits
 RE_FALSE_LIMIT = re.compile(r'#{(?!paw}).*]}')
 VARIABLE = 'atomic.%s.%s'  # technique and input. No variable of Caldera itself starts like this
 
@@ -68,7 +69,7 @@ def with_variables(entries: dict, test: dict) -> tuple[dict, dict[str, str]]:
     for name in inputs.keys() - set(made_up):
         details = inputs[name]
         if details.get('default') is None:
-            inputs[name] = dict(details, default='' if RE_NOT_NEEDED.search(f'{name} {details.get("description")}') else None)
+            inputs[name] = dict(details, default='')  # one that is needed is made up
         elif isinstance(details['default'], str):
             inputs[name] = dict(details, default=_fill_in(details['default'], examples))
 
