@@ -233,10 +233,10 @@ class AtomicService(BaseService):
         """
 
         payloads = []
-        defaults = dict((key, val) for key, val in test.get('input_arguments', dict()).items())
+        defaults = test.get('input_arguments') or dict()
         for _ in defaults:  # a default can name another input, so look again, at most once for each input
             for full_var_str, varname in dict.fromkeys(RE_VARIABLE.findall(string_to_analyse)):
-                default_var = defaults.get(varname, dict()).get('default')
+                default_var = (defaults.get(varname) or dict()).get('default')
 
                 if default_var is not None:
                     default_var, new_payloads = self._catch_path_to_atomics_folder(str(default_var), platform)
@@ -351,12 +351,12 @@ class AtomicService(BaseService):
         """
         payloads = []
         dep_construct = ""
-        if 'dependencies' in test:
+        if test.get('dependencies'):
             for dependence in test['dependencies']:
                 try:
                     test_exc = test.get('dependency_executor_name', executor)
-                    dep_construct = await self._prereq_formater(dependence.get('prereq_command', ''),
-                                                                dependence.get('get_prereq_command', ''),
+                    dep_construct = await self._prereq_formater(dependence.get('prereq_command') or '',
+                                                                dependence.get('get_prereq_command') or '',
                                                                 test_exc,
                                                                 executor,
                                                                 dep_construct)
@@ -365,7 +365,7 @@ class AtomicService(BaseService):
         precmd = f"{dep_construct} \n {test['executor']['command']}" if dep_construct else test['executor']['command']
         command, payloads_command = await self._prepare_cmd(test, platform, executor, precmd)
         cleanup, payloads_cleanup = await self._prepare_cmd(test, platform, executor,
-                                                            test['executor'].get('cleanup_command', ''))
+                                                            test['executor'].get('cleanup_command') or '')
         payloads.extend(payloads_command)
         payloads.extend(payloads_cleanup)
 

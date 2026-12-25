@@ -1,3 +1,4 @@
+import copy
 import glob
 import hashlib
 import json
@@ -601,7 +602,7 @@ class TestPopulateDictTechniquesTactics:
     @pytest.mark.asyncio
     async def test_populates_mapping(self, atomic_svc, mitre_json_data):
         mock_file = mock_open(read_data=json.dumps(mitre_json_data))
-        with patch('builtins.open', mock_file):
+        with patch('builtins.open', mock_file), patch('os.path.isfile', return_value=True):
             await atomic_svc._populate_dict_techniques_tactics()
 
         assert 'T1016' in atomic_svc.technique_to_tactics
@@ -779,6 +780,33 @@ class TestSaveAbility:
         files = os.listdir(ability_dir)
         assert len(files) == 1
         assert files[0].endswith('.yml')
+
+    async def test_save_ability_with_an_empty_part(self, atomic_svc, atomic_entries, tmp_path):
+        """Every part of a test except for the needed ones can be there without a value."""
+        needed = {'name', 'supported_platforms', 'executor', 'command'}
+        atomic_svc.data_dir = str(tmp_path)
+        test = dict(name='full', description='all parts', supported_platforms=['linux'],
+                    input_arguments=dict(file=dict(description='a file', type='path', default='/tmp/file')),
+                    dependency_executor_name='sh',
+                    dependencies=[dict(description='the file', prereq_command='if [ -f #{file} ]; then exit 0; else exit 1; fi;',
+                                       get_prereq_command='touch #{file}')],
+                    executor=dict(command='cat #{file}', cleanup_command='rm #{file}', name='sh', elevation_required=False))
+
+        def parts(value, way=()):
+            for key, inner in value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ():
+                yield (*way, key)
+                yield from parts(inner, (*way, key))
+
+        optional = [way for way in parts(test) if not isinstance(way[-1], int) and way[-1] not in needed]
+        assert len(optional) >= 12
+        for *way, last in optional:
+            for empty in (None, ''):
+                changed = copy.deepcopy(test)
+                inner = changed
+                for key in way:
+                    inner = inner[key]
+                inner[last] = empty
+                assert await atomic_svc._save_ability(atomic_entries, changed) is True, (*way, last)
 
     @pytest.mark.asyncio
     async def test_save_ability_manual_skipped(self, atomic_svc, atomic_entries, atomic_test_manual):
