@@ -75,6 +75,33 @@ After clicking yes, it will then take some time for the abilities to complete re
 - The prerequisites of an ART test run on the agent, in front of the command of the ability: each check, and the installation if the check fails. This can download and install programs. A prerequisite is left out if its installation only prints a text, if its check has no `exit`, or if it cannot be started from the shell of the command (the log then has a warning).
 - ART tests are not full adversary attack chains/ emulations.
 - Some ART tests are incomplete.
-- When importing tests from Atomic Red Team, this plugin also catches `$PathToAtomicsFolder` usages pointing to an existing file. It then imports the files as payloads and fixes path usages. Note other usages are not handled. If a path with `$PathToAtomicsFolder` points to an existing directory or an unexisting file, we will not process it any further and ingest it "as it is". Examples of such usages below:
-  - https://github.com/redcanaryco/atomic-red-team/blob/a956d4640f9186a7bd36d16a63f6d39433af5f1d/atomics/T1022/T1022.yaml#L99
-  - https://github.com/redcanaryco/atomic-red-team/blob/ab0b391ac0d7b18f25cb17adb330309f92fa94e6/atomics/T1056/T1056.yaml#L24
+- The files of the Atomic Red Team repository that a test names are payloads of the ability. A folder brings all its files, and a test that names a folder with more than 50 files is left out, with a warning in the log.
+- A value for a variable is escaped by Caldera for the shell of the ability. In a text in quotes, or in a prerequisite that runs in another shell, a value with spaces or quotes can arrive changed.
+
+## Files on the target:
+
+`PathToAtomicsFolder` is a folder that no target has. The plugin writes a real one instead:
+
+| | Windows | Linux, macOS |
+|---|---|---|
+| Files of the ability, in the order of the repository | `C:\caldera-<paw>\<start of the ability id>` | `/tmp/caldera-<paw>/<start of the ability id>` |
+| `ExternalPayloads`: what prerequisites download, for all abilities of the agent | `C:\caldera-<paw>\ExternalPayloads` | `/tmp/caldera-<paw>/ExternalPayloads` |
+
+The ability copies its payloads there before anything else, and its cleanup removes its own folder. `ExternalPayloads` stays, so that nothing is downloaded twice; delete it when you are done. The user of the agent needs the right to write there.
+
+## Values that you have to give:
+
+Some tests come with a value that is only an example, such as `/path/to/script`, `target.example.com` or `DOMAIN\user`, or with none. Such a value is a variable of the ability, for example `#{atomic.T1105.remote_host}`. The description of the ability lists its variables under "Needs a value for", with the example of the test. Add a fact with the same name (`atomic.T1105.remote_host`) and your value to the fact source of the operation. Without a value the ability does not run. A default that works as it is, such as a file in `/tmp`, stays filled in.
+
+Tests of one technique share a variable if they have the same input with the same example. If the example differs, the name ends with a number.
+
+## Import the tests again:
+
+The tests are imported only once. A server that has them already keeps the old abilities after an update of this plugin. To import them again:
+
+1. Stop Caldera.
+2. If you changed abilities of this plugin, keep a copy of `plugins/atomic/data/abilities`: your changes are in there.
+3. Delete the folder `plugins/atomic/data/abilities`.
+4. Start Caldera. The import takes a while.
+
+An ability keeps its id if its test did not change, so adversary profiles find it again.
