@@ -112,6 +112,8 @@ The tests are imported only once. An import that did not get to its end, because
 6. Put the line `- atomic` back and start Caldera. The import takes a while.
 7. Make your own changes again in the new abilities. A file from your copy would bring the old command back.
 
+If the first download was cut off with an older version of this plugin, `plugins/atomic/data/atomic-red-team` can stay incomplete, and then some or all abilities are missing. This version does not repair such a folder: in step 3 delete both `plugins/atomic/data/atomic-red-team` and `plugins/atomic/data/abilities`, and the plugin downloads and imports everything again.
+
 This needs the version of Caldera that comes with this version of the plugin; an older one keeps the abilities of a plugin that is not in the list.
 
 An ability keeps its id if its test did not change, so adversary profiles find it again. If the test did change, the ability has a new id: add it to your profiles again.
