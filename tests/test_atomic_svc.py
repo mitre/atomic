@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import string
 import subprocess
 import pytest
 import yaml
@@ -343,11 +344,21 @@ class TestHandleMultilineCommands:
         ('@"\n"@', '""'), ("@'\n\n'@", '""'),
         ("'one\n  # ''two''\n\n($three \"'", '"one`n  # \'two\'`n`n(`$three `""'),
         ('"one `"\n""two"" # $(3)`\n{"', '"one `"`n""two"" # $(3)`n{"'),
+        ('"\'$HOME\' is\nit\'\'s"', '"\'$HOME\' is`nit\'\'s"'),
     ])
     def test_a_powershell_text_on_several_lines_is_written_on_one(self, text, want):
         """An agent gets a command without its line breaks. The text means the same: nothing in it is a command or a comment."""
         assert AtomicService._handle_multiline_commands(f'a\n$b = {text}\nc {text} # d\ne', 'psh') == f'a; $b = {want}; c {want}; e'
         assert read_by_powershell(want) == read_by_powershell(text)
+
+    @pytest.mark.parametrize('sign', string.punctuation)
+    @pytest.mark.parametrize('start, end', [('"', '"'), ("'", "'"), ('@"\n', '\n"@'), ("@'\n", "\n'@")])
+    def test_every_sign_in_a_powershell_text_keeps_its_meaning(self, start, end, sign):
+        """Each sign is there twice: a quote ends no text then."""
+        text = f'{start}{sign * 2}$HOME{sign * 2} a\n{sign * 2} b {sign * 2}{end}'
+        joined = AtomicService._handle_multiline_commands(text, 'psh')
+        assert '\n' not in joined
+        assert read_by_powershell(joined) == read_by_powershell(text)
 
     @pytest.mark.parametrize('line', ['"b"', '(c)', '$d', '$e[0]', '${f}'])
     def test_a_name_follows_its_dot(self, line):

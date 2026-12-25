@@ -308,7 +308,7 @@ class AtomicService(BaseService):
         """
         in_lines = text[0] == '@'  # then a quote inside of the text is an ordinary character
         content = text[text.index('\n') + 1:-3] if in_lines else text[1:-1]
-        if "'" in text[:2]:
+        if text.lstrip('@').startswith("'"):
             content = re.sub('([`$"\u201c\u201d\u201e])', r'`\1', content if in_lines else content.replace("''", "'"))
             return '"%s"' % content.replace('\n', '`n')
 
