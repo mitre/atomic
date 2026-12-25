@@ -845,6 +845,34 @@ class TestOneBrokenPiece:
             steps(None)
             assert await server() == expected, refused
 
+    async def test_a_clone_is_never_mixed_with_parts_that_somebody_puts_beside_it(self, server, library, tmp_path):
+        """Caldera was stopped before it moved the clone up. Then somebody put some parts, in each choice, of another library there."""
+        (library / 'README').write_text('of the clone')
+        cloned, other, data = await server(), tmp_path / 'other', tmp_path / 'server' / hook.data_dir
+        shutil.copytree(library, other)
+        (other / 'README').write_text('of somebody')
+        shutil.rmtree(other / 'atomics' / 'T1235')
+        repository, parts = data / 'atomic-red-team', sorted(os.listdir(library))
+        assert len(parts) == 3
+        for names in (chosen for number in range(1, len(parts) + 1) for chosen in itertools.combinations(parts, number)):
+            for folder in os.listdir(data):
+                shutil.rmtree(data / folder)
+            shutil.copytree(library, repository / COMPLETE)
+            shutil.copytree(other, repository, dirs_exist_ok=True, ignore=lambda folder, _: {*parts} - {*names} if folder == str(other) else ())
+            before = self.content_of(data)
+            for _ in range(2):
+                with pytest.raises(FileExistsError, match=re.escape(', '.join(names))):
+                    await server()
+                assert self.content_of(data) == before, names
+        # The message names two ways out: to keep what is beside the clone, and to empty the folder
+        shutil.rmtree(repository / COMPLETE)
+        assert (await server()).keys() == {'T1234 first', 'T1234 second'} and self.content_of(repository) == {
+            repository / file.relative_to(other): content for file, content in self.content_of(other).items()}
+        shutil.rmtree(data / ABILITIES)
+        shutil.rmtree(repository)
+        repository.mkdir()
+        assert await server() == cloned
+
     async def test_a_part_of_a_clone_never_gets_into_a_library_that_somebody_puts_there(self, server, library):
         expected = await server()
         shutil.rmtree(os.path.join(hook.data_dir, ABILITIES))

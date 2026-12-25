@@ -94,7 +94,7 @@ class AtomicService(BaseService):
         nothing is on disk and the clone fails, the import is skipped instead of
         crashing the plugin. You can use a specific url via the `repo_url`
         parameter (eg. if you want to use a fork).
-        :raises OSError: If the parts of a new clone cannot be moved to their place. The next start tries it again
+        :raises OSError: If the parts of a new clone cannot be moved to their place, or something else is there. The next start tries it again
         """
         if not repo_url:
             repo_url = 'https://github.com/redcanaryco/atomic-red-team.git'
@@ -127,7 +127,13 @@ class AtomicService(BaseService):
             await self._update_atomic_red_team_repo()
 
         if os.path.isdir(complete):
-            for name in os.listdir(complete):
+            parts = os.listdir(complete)
+            taken = [name for name in sorted(parts) if os.path.lexists(os.path.join(self.repo_dir, name))]
+            if taken:
+                raise FileExistsError(f'{self.repo_dir} has a new clone in its folder {COMPLETE}, and {", ".join(taken)} of another library beside it. '
+                                      f'Nothing was moved. Delete {COMPLETE} to use what is beside it, or delete everything in the folder, '
+                                      'hidden files too, to get a new clone. Then start Caldera again')
+            for name in parts:
                 os.replace(os.path.join(complete, name), os.path.join(self.repo_dir, name))
             os.rmdir(complete)
 
