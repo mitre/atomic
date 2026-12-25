@@ -13,6 +13,7 @@ import pytest
 import yaml
 from collections import defaultdict
 
+import app.atomic_svc as atomic_svc_module
 import hook
 from app.atomic_inputs import COMPUTER, SECRET
 from app.atomic_library import MAX_FILES
@@ -679,7 +680,7 @@ class TestOneBrokenPiece:
         for folder in ('data', 'payloads'):
             (tmp_path / 'server' / 'plugins' / 'atomic' / folder).mkdir(parents=True)
 
-        def git(command, **_):
+        def git(command, check=False, **_):
             if command[1] == 'clone':
                 if os.path.exists(command[-1]) and os.listdir(command[-1]):
                     raise subprocess.CalledProcessError(128, command)
@@ -718,6 +719,47 @@ class TestOneBrokenPiece:
         abilities, warnings = await start_with('atomics/T1235/T1235.yaml', content)
         assert sorted(abilities) == ['T1234 first', 'T1234 second']
         assert ['T1235.yaml' in warning and '\n' not in warning for warning in warnings] == [True]
+
+    @pytest.mark.parametrize('place', ['missing', 'empty folder', 'link', 'volume'])
+    @pytest.mark.parametrize('killed', [False, True], ids=['git fails', 'killed'])
+    async def test_the_library_comes_whatever_its_folder_is(self, server, library, tmp_path, monkeypatch, place, killed):
+        """The first clone brings only a part. The next start brings everything, and the one behind it keeps it."""
+        (library / '.git').mkdir()
+        expected, git = await server(), atomic_svc_module.run
+        repository = os.path.join(hook.data_dir, 'atomic-red-team')
+        for folder in os.listdir(hook.data_dir):
+            shutil.rmtree(os.path.join(hook.data_dir, folder))
+        if place != 'missing':
+            os.mkdir(tmp_path / 'elsewhere' if place == 'link' else repository)
+        if place == 'link':
+            os.symlink(tmp_path / 'elsewhere', repository)
+
+        def _busy(step):
+            def _step(*paths, **options):
+                if repository in paths:
+                    raise OSError(errno.EBUSY, 'Resource busy')
+                return step(*paths, **options)
+            return _step
+        for name in ('rmdir', 'rename', 'replace') if place == 'volume' else ():
+            monkeypatch.setattr(os, name, _busy(getattr(os, name)))
+
+        def _failing_git(command, check=False, **_):
+            git(command)
+            shutil.rmtree(os.path.join(command[-1], 'atomics', 'T1235'))  # git leaves the files that are there if the disk gets full
+            if killed:
+                raise Killed()
+            if check:
+                raise subprocess.CalledProcessError(128, command)
+            return subprocess.CompletedProcess(command, 128)
+        monkeypatch.setattr(atomic_svc_module, 'run', _failing_git)
+        try:
+            assert await server() == {}
+        except Killed:
+            pass
+        monkeypatch.setattr(atomic_svc_module, 'run', git)
+        assert await server() == expected == await server()
+        assert sorted(os.listdir(hook.data_dir)) == [ABILITIES, 'atomic-red-team'] and set(os.listdir(repository)) == set(os.listdir(library))
+        assert os.path.islink(repository) == (place == 'link')
 
     async def test_whatever_is_broken_costs_only_itself(self, server, start_with, library):
         """Breaks every file of the library, and every value in the files that the import reads, in several ways."""

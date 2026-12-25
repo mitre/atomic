@@ -96,14 +96,25 @@ class AtomicService(BaseService):
         if not repo_url:
             repo_url = 'https://github.com/redcanaryco/atomic-red-team.git'
 
-        if not os.path.exists(self.repo_dir) or not os.listdir(self.repo_dir):
+        if not os.path.exists(self.repo_dir) or not set(os.listdir(self.repo_dir)) - {UNFINISHED}:
             self.log.debug('cloning repo %s' % repo_url)
-            unfinished = self.repo_dir + UNFINISHED
+            unfinished, whole = self.repo_dir + UNFINISHED, True
+            try:
+                os.rmdir(self.repo_dir)
+            except FileNotFoundError:
+                pass
+            except OSError:  # a mounted volume or a link: no other folder can take its place, so its content comes one by one
+                unfinished, whole = os.path.join(self.repo_dir, UNFINISHED), False
             shutil.rmtree(unfinished, ignore_errors=True)
             try:
                 run(['git', 'clone', '--depth', '1', repo_url, unfinished],
                     check=True, stdout=DEVNULL, stderr=DEVNULL)
-                os.replace(unfinished, self.repo_dir)
+                if whole:
+                    os.replace(unfinished, self.repo_dir)
+                else:
+                    for name in os.listdir(unfinished):
+                        os.replace(os.path.join(unfinished, name), os.path.join(self.repo_dir, name))
+                    os.rmdir(unfinished)
                 self.log.debug('clone complete')
             except (CalledProcessError, OSError) as e:
                 self.log.warning('Could not clone Atomic Red Team repo (offline?): %s. '
