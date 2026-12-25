@@ -17,7 +17,7 @@ import app.atomic_svc as atomic_svc_module
 import hook
 from app.atomic_inputs import ACCOUNT, COMPUTER, SECRET
 from app.atomic_library import MAX_FILES
-from app.atomic_svc import ABILITIES, EXECUTORS, RE_VARIABLE, UNFINISHED
+from app.atomic_svc import ABILITIES, COMPLETE, EXECUTORS, RE_VARIABLE, UNFINISHED
 
 REPOSITORY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'atomic-red-team')
 PAW = '#{paw}'  # the one variable of Caldera itself that the plugin writes into a command
@@ -1008,13 +1008,15 @@ class TestOneBrokenPiece:
             assert self.content_of(tmp_path / 'server', without=(data, plugin / 'payloads')) == before, names
             assert abilities == expected or {'atomics', 'atomic_red_team'} & {*names}, names
 
-    async def test_the_library_is_updated_and_no_failure_of_git_stops_the_import(self, git_server, git, library, monkeypatch):
-        """Refuses each command of git once, as if it failed and as if there was no git."""
+    @pytest.mark.parametrize('newer', [False, True], ids=['up to date', 'a newer one'])
+    async def test_the_library_is_updated_and_no_failure_of_git_stops_the_import(self, git_server, git, library, monkeypatch, newer):
+        """The library on the disk has lost a file. Refuses each command of git once, as if it failed and as if there was no git."""
         old, run = await git_server(), atomic_svc_module.run
-        tests = [make_test('new', 'ls')]
-        (library / 'atomics' / 'T1234' / 'T1234.yaml').write_text(yaml.dump(entry(tests)))
-        self.commit(git, library)
-        new = {'new', *(name for name in old if name.startswith('T1235'))}
+        new = old.keys()
+        if newer:
+            (library / 'atomics' / 'T1234' / 'T1234.yaml').write_text(yaml.dump(entry([make_test('new', 'ls')])))
+            self.commit(git, library)
+            new = {'new', *(name for name in old if name.startswith('T1235'))}
         repository = os.path.join(hook.data_dir, 'atomic-red-team')
         shutil.copytree(repository, 'keep')
         for error in (FileNotFoundError('git'), subprocess.CalledProcessError(128, 'git')):
@@ -1036,3 +1038,18 @@ class TestOneBrokenPiece:
                 assert abilities.keys() in (old.keys(), new), refused
             assert abilities.keys() == new and {ability['tactic'] for ability in abilities.values()} == {'discovery'}
             assert refused >= 4
+
+    async def test_a_newer_library_does_not_disturb_a_clone_that_is_still_moved(self, git_server, git, library):
+        """Caldera was stopped when only one part, each in its turn, was at its place."""
+        expected = await git_server()
+        shutil.copytree(os.path.join(hook.data_dir, 'atomic-red-team'), 'keep')
+        for file in ('README', 'atomics/T1234/more.sh'):
+            (library / file).write_text('newer')
+        self.commit(git, library)
+        repository, parts = os.path.join(hook.data_dir, 'atomic-red-team'), sorted(os.listdir('keep'))
+        assert len(parts) == 3
+        for part in parts:
+            shutil.rmtree(hook.data_dir)
+            shutil.copytree('keep', os.path.join(repository, COMPLETE))
+            os.rename(os.path.join(repository, COMPLETE, part), os.path.join(repository, part))
+            assert await git_server() == expected and sorted(os.listdir(repository)) == parts, part
