@@ -12,7 +12,7 @@ from subprocess import DEVNULL, PIPE, CalledProcessError, run
 
 from app.utility.base_world import BaseWorld
 from app.utility.base_service import BaseService
-from plugins.atomic.app.atomic_inputs import RE_VARIABLE, with_variables
+from plugins.atomic.app.atomic_inputs import RE_VARIABLE, VARIABLE, with_variables
 from plugins.atomic.app.atomic_library import LibraryError, LibraryOnTarget
 
 PLATFORMS = dict(windows='windows', macos='darwin', linux='linux')
@@ -44,6 +44,8 @@ RE_PSH_LONE_QUOTE = re.compile('(?<!`)["\'\u2018-\u201e]')
 PSH_CODE = r'''"[^"]*"|'[^']*'|[^()"']'''  # inside of $( ), apart from more brackets
 RE_PSH_IN_TEXT = re.compile(r'(?P<code>\$\((?:%s|\((?:%s|\((?:%s)*\))*\))*\))|(?P<open>\$\()|(?P<line>`?\n)|(?P<tick>`.)|(?P<quote>["\u201c\u201d\u201e])' % ((PSH_CODE,) * 3))
 RE_PRINTS = re.compile(r'\s*(?:(?:echo|write-host|write-output|exit)(?![\w-])[^<>|&(]*)?', re.IGNORECASE)  # a command that only prints a text
+# Names a variable in a command and does nothing with it. The quotes are chosen so that every value stays one text, as Caldera escapes it
+MENTION = dict(cmd='(set atomic_value=%s) & ', psh='$null = "%s"; ', sh=': %s; ')
 PREFIX_HASH_LEN = 6
 FOLDER_ID_LEN = 8
 
@@ -462,6 +464,9 @@ class AtomicService(BaseService):
         payloads = {file: self._handle_attachment(os.path.join(library.atomics_dir, file)) for file in library.files_of(paths)}
         command = library.set_up(paths, payloads, executor) + command
         cleanup = library.take_away(paths, cleanup, executor)
+        for variable, name in dict.fromkeys(RE_VARIABLE.findall(cleanup)):  # Caldera gives a cleanup only the values that its command had
+            if name.startswith(VARIABLE.partition('%')[0]) and variable not in command:
+                command = MENTION.get(executor, MENTION['sh']) % variable + command
 
         return command, cleanup, list(dict.fromkeys(payloads.values()))
 

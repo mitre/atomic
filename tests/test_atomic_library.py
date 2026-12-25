@@ -75,6 +75,8 @@ def problems_of(ability):
         if sorted(payloads) != sorted(set(copied)):
             wrong.append('a payload that is not put in its place')
         in_command, in_cleanup = ({name for _, name in RE_VARIABLE.findall(text)} - {'paw'} for text in (command, cleanup))
+        if in_cleanup - in_command:
+            wrong.append('a variable that only the cleanup has')
         wrong += [f'a variable without the name of the plugin: {name}' for name in in_command | in_cleanup if not OWN_VARIABLE.fullmatch(name)]
         wrong += [f'a variable that is not explained: {name}' for name in in_command | in_cleanup if f'{name}:' not in ability['description']]
         if SHOWN_AS_EXAMPLE.search(whole):
@@ -266,6 +268,12 @@ class TestMadeUpInputs:
         """Core reads what stands in [ ] as a limit."""
         ability, = await convert(make_test('a', 'use #{the [first] user}', inputs={'the [first] user': 'DOMAIN\\user'}))
         assert next(parts_of(ability))[2] == 'use #{atomic.T1234.the__first__user}'
+
+    @pytest.mark.parametrize('shell', ['sh', 'powershell', 'command_prompt'])
+    async def test_a_variable_of_the_cleanup_gets_its_value(self, convert, shell):
+        """Core gives a cleanup only the values that the command had."""
+        ability, = await convert(make_test('a', 'use it', shell, 'windows', inputs=dict(host='victim-host'), cleanup='undo #{host}'))
+        assert problems_of(ability) == [] and next(parts_of(ability))[2].endswith('use it')
 
     async def test_the_id_of_an_ability_is_that_of_its_test(self, convert):
         ability, = await convert(make_test('a', 'use #{user}', inputs=dict(user='DOMAIN\\user')))
