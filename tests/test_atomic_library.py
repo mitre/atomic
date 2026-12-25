@@ -1,18 +1,22 @@
+import errno
 import functools
 import glob
 import hashlib
 import itertools
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import pytest
 import yaml
 from collections import defaultdict
 
+import hook
 from app.atomic_inputs import COMPUTER, SECRET
 from app.atomic_library import MAX_FILES
-from app.atomic_svc import EXECUTORS, RE_VARIABLE
+from app.atomic_svc import ABILITIES, EXECUTORS, RE_VARIABLE, UNFINISHED
 
 REPOSITORY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'atomic-red-team')
 PAW = '#{paw}'  # the one variable of Caldera itself that the plugin writes into a command
@@ -647,3 +651,161 @@ class TestWholeLibrary:
             pytest.skip('Atomic Red Team was not downloaded')
         abilities, problems = await self.look_at(atomic_svc, tmp_path, REPOSITORY)
         assert len(abilities) >= self.AT_LEAST and problems == set()
+
+
+class Killed(BaseException):
+    """The process ends here. Nothing in the plugin can catch it."""
+
+
+class TestOneBrokenPiece:
+    """Whatever is broken in the library costs only itself, and an import that did not get to its end is done again."""
+
+    STIX = 'atomic_red_team/enterprise-attack.json'
+    WRONG = dict(text='abc', number=5, list=['abc'], dictionary=dict(abc=5), nothing=None)
+    stop = None  # called before each step on the disk while an import is watched
+
+    @pytest.fixture
+    def server(self, tmp_path, library, monkeypatch):
+        """A server with an empty plugin. git brings the small library, file by file -> a function that starts the server and returns its abilities."""
+        (library / 'atomic_red_team').mkdir()
+        tactics = [dict(type='attack-pattern', external_references=[dict(source_name='mitre-attack', external_id=f'T{number}')],
+                        kill_chain_phases=[dict(kill_chain_name='mitre-attack', phase_name='discovery')]) for number in (1234, 1235)]
+        (library / self.STIX).write_text(json.dumps(dict(objects=tactics)))
+        for technique in ('T1234', 'T1235'):
+            tests = [make_test(f'{technique} {name}', 'use #{host} PathToAtomicsFolder/T1234/src/a.sh', inputs=dict(host='victim-host'),
+                               dependencies=[prereq('test -f x || exit 1', 'touch x')]) for name in ('first', 'second')]
+            (library / 'atomics' / technique).mkdir(exist_ok=True)
+            (library / 'atomics' / technique / f'{technique}.yaml').write_text(yaml.dump(entry(tests, technique)))
+        for folder in ('data', 'payloads'):
+            (tmp_path / 'server' / 'plugins' / 'atomic' / folder).mkdir(parents=True)
+
+        def git(command, **_):
+            if command[1] == 'clone':
+                if os.path.exists(command[-1]) and os.listdir(command[-1]):
+                    raise subprocess.CalledProcessError(128, command)
+                shutil.copytree(library, command[-1], dirs_exist_ok=True)
+            return subprocess.CompletedProcess(command, 0, stdout='')
+
+        async def _start():
+            await hook.enable({})
+            saved = [yaml.safe_load(open(file, encoding='utf-8')) for file in glob.glob(f'{hook.data_dir}/{ABILITIES}/*/*.yml')]
+            return {str(ability['name']): ability for ability, in saved}
+        monkeypatch.setattr('app.atomic_svc.run', git)
+        monkeypatch.chdir(tmp_path / 'server')
+        return _start
+
+    @pytest.fixture
+    async def start_with(self, server, library, caplog):
+        """Start a new server whose library has another content in one file -> its abilities and the warnings."""
+        async def _start_with(file, content):
+            keep = (library / file).read_bytes()
+            (library / file).write_bytes(content)
+            for folder in os.listdir(hook.data_dir):
+                shutil.rmtree(os.path.join(hook.data_dir, folder))
+            caplog.clear()
+            abilities = await server()
+            assert await server() == abilities  # nothing changes at the next start
+            (library / file).write_bytes(keep)
+            return abilities, [record.getMessage() for record in caplog.records if record.levelname == 'WARNING']
+        return _start_with
+
+    @pytest.mark.parametrize('content', [
+        b'atomic_tests: [', b'attack_technique: T1235\ndisplay_name: x\n', b'attack_technique: T1235\ndisplay_name: x\natomic_tests: abc\n',
+        b'atomic_tests: 5\nattack_technique: T1235', b'atomic_tests: []\ndisplay_name: x\n', b'attack_technique: T1235\natomic_tests: []\n# \xff',
+        b'', b'- a', b'abc', b'attack_technique: T1235\natomic_tests: []\n---\n'
+    ])
+    async def test_a_file_that_cannot_be_read_costs_only_itself(self, start_with, content):
+        abilities, warnings = await start_with('atomics/T1235/T1235.yaml', content)
+        assert sorted(abilities) == ['T1234 first', 'T1234 second']
+        assert ['T1235.yaml' in warning and '\n' not in warning for warning in warnings] == [True]
+
+    async def test_whatever_is_broken_costs_only_itself(self, server, start_with, library):
+        """Breaks every file of the library, and every value in the files that the import reads, in several ways."""
+        def broken(value, whole, write):
+            """The whole content for each value in it that is left out or of another kind."""
+            for key in list(value) if isinstance(value, dict) else range(len(value)) if isinstance(value, list) else ():
+                keep = value[key]
+                for wrong in self.WRONG.values():
+                    value[key] = wrong
+                    yield write(whole).encode()
+                value[key] = keep
+                yield from broken(keep, whole, write)
+                if isinstance(value, dict):
+                    del value[key]
+                    yield write(whole).encode()
+                    value[key] = keep
+
+        def whole_tests(content, technique):
+            """The tests of a damaged file of which nothing is damaged."""
+            try:
+                part = yaml.safe_load(content)
+                return part['atomic_tests'] if part['attack_technique'] == technique and 'display_name' in part and isinstance(part['atomic_tests'], list) else []
+            except (yaml.YAMLError, UnicodeError, KeyError, TypeError):
+                return []
+
+        expected, tried = await server(), 0
+        assert len(expected) == 4
+        for path in sorted(path for path in library.rglob('*') if path.is_file()):
+            file, content = str(path.relative_to(library)), path.read_bytes()
+            read, write = dict(yaml=(yaml.safe_load, yaml.dump), json=(json.loads, json.dumps)).get(path.suffix[1:], (None, None))
+            whole, tests = (read(content), read(content).get('atomic_tests')) if read else (None, None)
+            for damaged in [b'', b'\xff', content[:len(content) // 2], content + b'\xff', *broken(whole, whole, write or str)]:
+                abilities, warnings = await start_with(file, damaged)
+                tried += 1
+                if path.suffix == '.yaml':  # a damaged test can be lost or have another content, but not without a word
+                    kept = whole_tests(damaged, path.stem)
+                    assert {test['name'] for test in tests if test in kept} <= abilities.keys(), (file, damaged)
+                    others = {name: ability for name, ability in expected.items() if not name.startswith(path.stem)}
+                    assert {name: abilities.get(name) for name in others} == others, (file, damaged)
+                    assert len(abilities) == len(expected) or any(path.stem in warning for warning in warnings), (file, damaged)
+                else:
+                    assert abilities.keys() == expected.keys(), (file, damaged)
+        assert tried >= 600
+
+    @pytest.fixture
+    def steps(self, monkeypatch):
+        """Every step on the disk below plugins/ calls TestOneBrokenPiece.stop first."""
+        def _look(event, arguments):
+            if TestOneBrokenPiece.stop and event.startswith(('open', 'os.', 'shutil.')) and arguments and str(arguments[0]).startswith('plugins'):
+                TestOneBrokenPiece.stop(event, arguments)
+        sys.addaudithook(_look)  # stays until the end of the process, but does nothing without stop
+        return lambda stop: monkeypatch.setattr(TestOneBrokenPiece, 'stop', stop and staticmethod(stop))
+
+    @pytest.mark.parametrize('error', [Killed(), OSError(errno.ENOSPC, 'No space left on device')], ids=['killed', 'disk full'])
+    async def test_an_import_that_did_not_end_is_done_again(self, server, steps, error):
+        """Stops the import before each of its steps on the disk, one after the other. The next start brings everything, and nothing of before."""
+        expected, stopped = await server(), 0
+        before = os.path.join(hook.data_dir, ABILITIES + UNFINISHED, 'discovery')
+        assert len(expected) == 4
+        while True:
+            for folder in os.listdir(hook.data_dir):
+                shutil.rmtree(os.path.join(hook.data_dir, folder))
+            os.makedirs(before)
+            with open(os.path.join(before, 'old.yml'), 'w') as file:
+                file.write(yaml.dump([dict(name='from an older library')]))
+            left = [stopped]
+
+            def _stop(event, arguments, left=left):
+                if isinstance(error, Killed) or event == 'os.mkdir' or event == 'open' and arguments[2] & (os.O_WRONLY | os.O_RDWR):
+                    left[0] -= 1
+                    if left[0] < 0:
+                        raise error
+            steps(_stop)
+            try:
+                await server()
+            except (Killed, OSError):
+                pass
+            steps(None)
+            assert await server() == expected, f'stopped before step {stopped}'
+            assert sorted(os.listdir(hook.data_dir)) == [ABILITIES, 'atomic-red-team']
+            if left[0] >= 0:
+                break
+            stopped += 1
+        assert stopped >= 20
+
+    async def test_more_tests_are_added_to_the_abilities_that_are_there(self, server, atomic_svc, library):
+        """A finished import stays as it is when somebody imports other files."""
+        expected = await server()
+        (library / 'more.yaml').write_text(yaml.dump(entry([make_test('more', 'ls')])))
+        await atomic_svc.populate_data_directory(str(library / 'more.yaml'))
+        assert (await server()).keys() == {*expected, 'more'}

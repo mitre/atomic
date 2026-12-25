@@ -1,3 +1,4 @@
+import errno
 import json
 import glob
 import hashlib
@@ -48,6 +49,10 @@ RE_PRINTS = re.compile(r'\s*(?:(?:echo|write-host|write-output|exit)(?![\w-])[^<
 MENTION = dict(cmd='(set atomic_value=%s) & ', psh='$null = "%s"; ', sh=': %s; ')
 PREFIX_HASH_LEN = 6
 FOLDER_ID_LEN = 8
+NEEDED_IN_FILE = dict(attack_technique=str, atomic_tests=list)  # without these, no test of a file of the library can be imported
+ABILITIES = 'abilities'  # the folder in data/ from which Caldera loads them. If it is there, the import is finished
+UNFINISHED = '.new'  # ending of a folder that gets its real name only when everything is in it
+NO_ROOM = (errno.ENOSPC, errno.EDQUOT)  # the disk is full: no fault of a test
 
 
 class ExtractionError(Exception):
@@ -93,9 +98,12 @@ class AtomicService(BaseService):
 
         if not os.path.exists(self.repo_dir) or not os.listdir(self.repo_dir):
             self.log.debug('cloning repo %s' % repo_url)
+            unfinished = self.repo_dir + UNFINISHED
+            shutil.rmtree(unfinished, ignore_errors=True)
             try:
-                run(['git', 'clone', '--depth', '1', repo_url, self.repo_dir],
+                run(['git', 'clone', '--depth', '1', repo_url, unfinished],
                     check=True, stdout=DEVNULL, stderr=DEVNULL)
+                os.replace(unfinished, self.repo_dir)
                 self.log.debug('clone complete')
             except (CalledProcessError, OSError) as e:
                 self.log.warning('Could not clone Atomic Red Team repo (offline?): %s. '
@@ -153,6 +161,8 @@ class AtomicService(BaseService):
         These data will be usable by caldera after importation.
         You can specify where the yaml files to import are located with the `path_yaml` parameter.
         By default, read the yaml files in the atomics/ directory inside the Atomic Red Team repository.
+        A file or a test that cannot be read is left out, with a warning.
+        :raises OSError: If the disk is full. The import is then not finished, and the next start does it again
         """
         if not self.technique_to_tactics:
             await self._populate_dict_techniques_tactics()
@@ -160,26 +170,58 @@ class AtomicService(BaseService):
         if not path_yaml:
             path_yaml = os.path.join(self.repo_dir, 'atomics', '**', 'T*.yaml')
 
+        finished = os.path.join(self.data_dir, ABILITIES)
+        unfinished = finished + UNFINISHED
+        shutil.rmtree(unfinished, ignore_errors=True)  # an import that was broken off
+        folder = finished if os.path.exists(finished) else unfinished
+
         at_total = 0
         at_ingested = 0
         errors = 0
         for filename in glob.iglob(path_yaml):
-            for entries in BaseWorld.strip_yml(filename):
-                for test in entries.get('atomic_tests'):
+            try:
+                parts = self._read_library_file(filename)
+            except Exception as e:
+                self.log.warning(f'Leaving out the file {filename}: {self._reason(e)}')
+                errors += 1
+                continue
+            for entries in parts:
+                for test in entries['atomic_tests']:
                     at_total += 1
                     try:
-                        if await self._save_ability(entries, test):
+                        if await self._save_ability(entries, test, folder):
                             at_ingested += 1
                     except Exception as e:
+                        if isinstance(e, OSError) and e.errno in NO_ROOM:
+                            raise
                         name = test.get('name') if isinstance(test, dict) else test
-                        reason = e if isinstance(e, ConversionError) else f'it cannot be read ({e!r})'
-                        self.log.warning(f'Leaving out "{name}" of {entries.get("attack_technique")}: {reason}')
+                        self.log.warning(f'Leaving out "{name}" of {entries["attack_technique"]}: {self._reason(e)}')
                         errors += 1
+
+        if os.path.exists(unfinished):
+            os.replace(unfinished, finished)
 
         errors_output = f' and ran into {errors} errors' if errors else ''
         self.log.debug(f'Ingested {at_ingested} abilities (out of {at_total}) from Atomic plugin{errors_output}')
 
     """ PRIVATE """
+
+    @staticmethod
+    def _reason(error):
+        """Return on one line why something is left out. The text of an error, because its repr can hold the whole file."""
+        return str(error) if isinstance(error, ConversionError) else f'it cannot be read ({type(error).__name__}: {" ".join(str(error).split())})'
+
+    @staticmethod
+    def _read_library_file(filename):
+        """
+        Return the content of a file of the library: a list, as a YAML file can have several parts.
+        :raises ConversionError: If the file has no tests or does not tell their technique
+        """
+        parts = BaseWorld.strip_yml(filename)
+        for key, kind in NEEDED_IN_FILE.items():
+            if not parts or not all(isinstance(part, dict) and isinstance(part.get(key), kind) for part in parts):
+                raise ConversionError(f'{key} is missing or of a wrong kind')
+        return parts
 
     @staticmethod
     def _gen_single_match_tactic_technique(mitre_json):
@@ -206,8 +248,8 @@ class AtomicService(BaseService):
         Use the file 'enterprise-attack.json' located in the Atomic Red Team repository.
 
         If the STIX file is missing (eg. the repo could not be cloned because the
-        host is offline), the mapping is left empty and abilities fall back to the
-        'redcanary-unknown' tactic rather than failing the import.
+        host is offline) or cannot be read, abilities without a mapping fall back to
+        the 'redcanary-unknown' tactic rather than failing the import.
         """
         enterprise_attack_path = os.path.join(self.repo_dir, 'atomic_red_team', 'enterprise-attack.json')
 
@@ -216,11 +258,15 @@ class AtomicService(BaseService):
                              'mapping (offline?).' % enterprise_attack_path)
             return
 
-        with open(enterprise_attack_path, 'r') as f:
-            mitre_json = json.load(f)
+        try:
+            with open(enterprise_attack_path, 'r', encoding='utf-8') as f:
+                mitre_json = json.load(f)
 
-        for phase_name, external_id in self._gen_single_match_tactic_technique(mitre_json):
-            self.technique_to_tactics[external_id].append(phase_name)
+            for phase_name, external_id in self._gen_single_match_tactic_technique(mitre_json):
+                if isinstance(phase_name, str):  # it becomes the name of a folder
+                    self.technique_to_tactics[external_id].append(phase_name)
+        except Exception as e:
+            self.log.warning(f'ATT&CK STIX ({enterprise_attack_path}) not used: {self._reason(e)}. Importing abilities without tactic mapping.')
 
     def _handle_attachment(self, attachment_path):
         # attachment_path must be a POSIX path
@@ -471,9 +517,10 @@ class AtomicService(BaseService):
 
         return command, cleanup, list(dict.fromkeys(payloads.values()))
 
-    async def _save_ability(self, entries, test):
+    async def _save_ability(self, entries, test, folder=None):
         """
         Return True if an ability was saved.
+        :param folder: Where to save it, by default the folder from which Caldera loads the abilities
         """
         ability_id = self._ability_id(test)
         test, variables = with_variables(entries, test)
@@ -512,7 +559,7 @@ class AtomicService(BaseService):
             data['description'] = '\n'.join([(test['description'] or '').rstrip(), '', 'Needs a value for:', *needed]).lstrip()
 
         if data['platforms']:  # this might be empty, if so there's nothing useful to save
-            d = os.path.join(self.data_dir, 'abilities', tactic)
+            d = os.path.join(folder or os.path.join(self.data_dir, ABILITIES), tactic)
             if not os.path.exists(d):
                 os.makedirs(d)
             file_path = os.path.join(d, '%s.yml' % ability_id)
