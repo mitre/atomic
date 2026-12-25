@@ -826,6 +826,25 @@ class TestOneBrokenPiece:
         monkeypatch.setattr(atomic_svc_module, 'run', git)
         assert await server() == expected == await server()
 
+    @pytest.mark.parametrize('new_server', ['link', 'volume'], indirect=True)
+    async def test_a_part_that_cannot_be_moved_is_moved_at_the_next_start(self, server, new_server, library, steps):
+        """Refuses to move each part of the finished clone once, one after the other."""
+        expected = await server()
+        for refused in range(len(os.listdir(library))):
+            new_server()
+            left = [refused]
+
+            def _refuse(event, arguments, left=left):
+                if event == 'os.rename' and COMPLETE in str(arguments[0]):
+                    left[0] -= 1
+                    if left[0] == -1:
+                        raise PermissionError(errno.EACCES, 'Permission denied')
+            steps(_refuse)
+            with pytest.raises(PermissionError):
+                await server()
+            steps(None)
+            assert await server() == expected, refused
+
     async def test_a_part_of_a_clone_never_gets_into_a_library_that_somebody_puts_there(self, server, library):
         expected = await server()
         shutil.rmtree(os.path.join(hook.data_dir, ABILITIES))
@@ -1038,6 +1057,19 @@ class TestOneBrokenPiece:
                 assert abilities.keys() in (old.keys(), new), refused
             assert abilities.keys() == new and {ability['tactic'] for ability in abilities.values()} == {'discovery'}
             assert refused >= 4
+
+    @pytest.mark.parametrize('missing', ['nothing', 'the checkout', 'git'])
+    async def test_a_library_that_git_cannot_update_is_used_with_a_warning(self, git_server, tmp_path, monkeypatch, caplog, missing):
+        expected, repository = await git_server(), os.path.join(hook.data_dir, 'atomic-red-team')
+        shutil.rmtree(os.path.join(hook.data_dir, ABILITIES))
+        if missing == 'the checkout':
+            shutil.rmtree(os.path.join(repository, '.git'))
+        if missing == 'git':
+            monkeypatch.setenv('PATH', str(tmp_path))
+        caplog.clear()
+        assert await git_server() == expected
+        warnings = [record.getMessage() for record in caplog.records if record.levelname == 'WARNING']
+        assert [warning.startswith(f'Not updating {repository}:') for warning in warnings] == [True] * (missing != 'nothing')
 
     async def test_a_newer_library_does_not_disturb_a_clone_that_is_still_moved(self, git_server, git, library):
         """Caldera was stopped when only one part, each in its turn, was at its place."""
