@@ -170,11 +170,10 @@ class AtomicService(BaseService):
                     try:
                         if await self._save_ability(entries, test):
                             at_ingested += 1
-                    except LibraryError as e:
-                        self.log.warning(f'Leaving out "{test["name"]}" of {entries["attack_technique"]}: {e}')
-                        errors += 1
                     except Exception as e:
-                        self.log.debug(e)
+                        name = test.get('name') if isinstance(test, dict) else test
+                        reason = e if isinstance(e, LibraryError) else f'it cannot be read ({e!r})'
+                        self.log.warning(f'Leaving out "{name}" of {entries.get("attack_technique")}: {reason}')
                         errors += 1
 
         errors_output = f' and ran into {errors} errors' if errors else ''
@@ -230,13 +229,13 @@ class AtomicService(BaseService):
         with open(attachment_path, 'rb') as f:
             h = hashlib.md5(f.read(), usedforsecurity=False).hexdigest()
         payload_name = h[:PREFIX_HASH_LEN] + '_' + payload_name
-        shutil.copyfile(attachment_path, os.path.join(self.payloads_dir, payload_name), follow_symlinks=False)
+        shutil.copyfile(attachment_path, os.path.join(self.payloads_dir, payload_name))
         return payload_name
 
     def _library_for(self, test, platform):
         """Return the library as an ability finds it on its target. Each ability has a folder of its own there."""
         name = (test.get('ability_id') or self._ability_id(test))[:FOLDER_ID_LEN]
-        return LibraryOnTarget(os.path.join(self.repo_dir, 'atomics'), platform, name)
+        return LibraryOnTarget(os.path.join(self.repo_dir, 'atomics'), platform, name, lambda problem: self.log.warning(f'"{test["name"]}": {problem}'))
 
     @staticmethod
     def _ability_id(test):
@@ -505,7 +504,7 @@ class AtomicService(BaseService):
                     data['platforms'][platform][executor]['parsers'] = {'plugins.atomic.app.parsers.atomic_powershell':
                                                                         [{'source': 'validate_me'}]}
 
-        used = json.dumps(data['platforms'])
+        used = json.dumps(data['platforms'], ensure_ascii=False)
         needed = [f'- {name}: {text}' for name, text in variables.items() if '#{%s}' % name in used]
         if needed:
             data['description'] = '\n'.join([(test['description'] or '').rstrip(), '', 'Needs a value for:', *needed]).lstrip()
