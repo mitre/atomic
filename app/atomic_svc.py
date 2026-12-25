@@ -21,11 +21,13 @@ LINKS = dict(cmd=('cmd', 'psh'), psh=('cmd', 'psh'), sh=('sh', 'bash'))  # execu
 CMD_SPECIAL = '&|<>()^'  # characters with a meaning of their own in cmd
 RE_PSH_SINGLE_QUOTE = re.compile("(['\u2018\u2019\u201a\u201b])")  # all of them end a text in single quotes
 # in PowerShell: a text in quotes (first the one that starts with @ and ends on a line of its own), a comment, a ` with its character
-RE_PSH_TEXT = re.compile(r'''@(["'])[^\S\n]*(?=\n).*?\n\1@|"(?:`.|[^"`])*"|'[^']*'|<#.*?#>|(?<![^\s;])#(?!{)[^\n]*|`.''', re.DOTALL)
+RE_PSH_TEXT = re.compile(r'''@(["'])[^\S\n]*(?=\n).*?\n\1@|"(?:`.|""|[^"`])*"|'(?:''|[^'])*'|<#.*?#>|(?<![^\s;])#(?!{)[^\n]*|`.''', re.DOTALL)
 RE_PSH_BRACKET = re.compile(r'`.|\bdo\s*{|[$@]?\(|[{})]', re.IGNORECASE)
 PSH_OPERATORS = 'and|or|xor|not|[ci]?(?:eq|ne|[gl][et]|(?:not)?(?:like|match|contains|in)|replace|split|join)'
 RE_PSH_GOES_ON = re.compile(r'(?:(?<!`)[({,|=]|\s\+|\s-(?:%s))\n|\n(?:[{|]|(?:else|elseif|catch|finally|until|param)\b)' % PSH_OPERATORS, re.IGNORECASE)
-RE_PSH_MAY_GO_ON = re.compile(r'[\0)]\.\n')  # a . behind a text or a bracket
+RE_PSH_NAME_FOLLOWS = re.compile(r'(?:[\0)\]}]|\$[\w:]+)\.\n')
+PSH_CODE = r'''"[^"]*"|'[^']*'|[^()"']'''  # inside of $( ), apart from more brackets
+RE_PSH_IN_TEXT = re.compile(r'(?P<code>\$\((?:%s|\((?:%s|\((?:%s)*\))*\))*\))|(?P<line>`?\n)|(?P<tick>`.)|(?P<quote>["\u201c\u201d\u201e])' % ((PSH_CODE,) * 3))
 RE_PRINTS = re.compile(r'\s*(?:(?:echo|write-host|write-output|exit)(?![\w-])[^<>|&(]*)?', re.IGNORECASE)  # a command that only prints a text
 RE_VARIABLE = re.compile('(#{(.*?)})', re.DOTALL)
 PREFIX_HASH_LEN = 6
@@ -262,12 +264,12 @@ class AtomicService(BaseService):
         texts = []
 
         def _put_aside(match):
-            """A text in quotes stays as it is, with its line breaks. A comment block, or a ` at the end of a line, is only a space."""
+            """The lines of a text in quotes are no commands. A comment block, or a ` at the end of a line, is only a space."""
             if match[0] == '`\n' or match[0].startswith('<#'):
                 return ' '
             if match[0][0] in '`#':
                 return match[0]
-            texts.append(match[0])
+            texts.append(AtomicService._powershell_text_on_one_line(match[0]) if '\n' in match[0] else match[0])
             return f'\0{len(texts) - 1}\0'
 
         if executor == 'psh':
@@ -299,10 +301,31 @@ class AtomicService(BaseService):
         return ''.join(to_concat)
 
     @staticmethod
+    def _powershell_text_on_one_line(text):
+        """
+        Return a text of PowerShell with `n for each line break, because an agent gets a command without its line breaks.
+        :param text: Text on several lines, with its quotes: "", '', @""@ or @''@
+        """
+        in_lines = text[0] == '@'  # then a quote inside of the text is an ordinary character
+        content = text[text.index('\n') + 1:-3] if in_lines else text[1:-1]
+        if "'" in text[:2]:
+            content = re.sub('([`$"\u201c\u201d\u201e])', r'`\1', content if in_lines else content.replace("''", "'"))
+            return '"%s"' % content.replace('\n', '`n')
+
+        def _keep_meaning(match):
+            if match['line']:
+                return '`n'
+            if match['code']:
+                return '$(%s)' % AtomicService._handle_multiline_commands(match['code'][2:-1], 'psh')
+            return '`' + match['quote'] if match['quote'] and in_lines else match[0]
+
+        return '"%s"' % RE_PSH_IN_TEXT.sub(_keep_meaning, content)
+
+    @staticmethod
     def _powershell_separators(lines):
         """
         Return what stands behind each line of PowerShell when it is joined with the next one: a ; if a statement ends there,
-        a space if it goes on. Where that depends on more than the two lines, the line break stays.
+        a space if it goes on, and nothing behind a . that asks for a name.
         :param lines: Lines of the command, without comments and without texts in quotes
         """
         separators, opened, closed, start = [], [], '', ''
@@ -318,7 +341,7 @@ class AtomicService(BaseService):
             if opened[-1:] == ['('] or ends_loop or RE_PSH_GOES_ON.search(pair):
                 separators.append(' ')
             else:
-                separators.append('\n' if RE_PSH_MAY_GO_ON.search(pair) else '; ')
+                separators.append('' if RE_PSH_NAME_FOLLOWS.search(pair) else '; ')
         return separators
 
     @staticmethod
@@ -484,8 +507,7 @@ class AtomicService(BaseService):
                 elif prereq.startswith('Write-Host'):
                     self.log.debug(f'Try to satisfy: {prereq.split("Write-Host ")[1]}')
             raise ExtractionError
-        one_line = '\n' not in prereq_test + prereq
-        if prereq_type not in LINKS.get(exec_type, ()) or (exec_type == 'cmd' and not one_line):
+        if prereq_type not in LINKS.get(exec_type, ()):
             self.log.warning(f'Unable to deduce a way to link a {prereq_type} prereq and a {exec_type} ability. '
                              f'Defaulting to just the ability - this may cause the produced ability to behave '
                              f'unexpectedly.')
@@ -507,7 +529,7 @@ class AtomicService(BaseService):
         """
         quotes = '"[^"]*"' if script_type == 'cmd' else '"[^"]*"|\'[^\']*\''
         alone = '""' if script_type == 'psh' else ''  # PowerShell prints a text that stands alone, the others run it
-        return all(command.strip() == alone or RE_PRINTS.fullmatch(command) for command in re.split('&&|;|\n', re.sub(quotes, '""', script)))
+        return all(command.strip() == alone or RE_PRINTS.fullmatch(command) for command in re.split('&&|;', re.sub(quotes, '""', script)))
 
     @staticmethod
     def _in_own_shell(script, script_type, caller_type):
