@@ -71,7 +71,7 @@ After clicking yes, it will then take some time for the abilities to complete re
 ## Known Limitations:
 
 - ART tests only specify techniques they address. This plugin creates a mapping and import abilities under the corresponding tactic. Yet sometimes multiple tactics are a match, and we do not know which one the test addresses. This will be fixed in the future thanks to the ATT&CK sub-techniques. As of now, we use a new tactic category called "multiple".
-- When a command/cleanup expands over multiple lines with one of them being a comment, it messes up the whole command/cleanup (as we reduce multiple lines into one with semi-colons).
+- The lines of a command, a cleanup or a prerequisite are joined into one: with `&&` for cmd, with `;` for the other shells. Lines that are comments are left out. A PowerShell text on several lines keeps its line breaks; a here-document of sh (`<< EOF`) does not, so it does not work.
 - The prerequisites of an ART test run on the agent, in front of the command of the ability: each check, and the installation if the check fails. This can download and install programs. A prerequisite is left out if its installation only prints a text, or if its check has no `exit`.
 - ART tests are not full adversary attack chains/ emulations.
 - Some ART tests are incomplete.

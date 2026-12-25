@@ -20,7 +20,12 @@ OWN_SHELL = dict(cmd='cmd /c', sh='sh -c', bash='bash -c',  # starts a script in
 LINKS = dict(cmd=('cmd', 'psh'), psh=('cmd', 'psh'), sh=('sh', 'bash'))  # executor of a command: shells for its prereqs
 CMD_SPECIAL = '&|<>()^'  # characters with a meaning of their own in cmd
 RE_PSH_SINGLE_QUOTE = re.compile("(['\u2018\u2019\u201a\u201b])")  # all of them end a text in single quotes
-RE_PSH_GOES_ON = re.compile(r'(\belse\s*\n|\n\s*(else|elseif|catch|finally)\b)', re.IGNORECASE)  # one statement on two lines
+# in PowerShell: a text in quotes (first the one that starts with @ and ends on a line of its own), a comment, a ` with its character
+RE_PSH_TEXT = re.compile(r'''@(["'])[^\S\n]*(?=\n).*?\n\1@|"(?:`.|[^"`])*"|'[^']*'|<#.*?#>|(?<![^\s;])#(?!{)[^\n]*|`.''', re.DOTALL)
+RE_PSH_BRACKET = re.compile(r'`.|\bdo\s*{|[$@]?\(|[{})]', re.IGNORECASE)
+PSH_OPERATORS = 'and|or|xor|not|[ci]?(?:eq|ne|[gl][et]|(?:not)?(?:like|match|contains|in)|replace|split|join)'
+RE_PSH_GOES_ON = re.compile(r'(?:(?<!`)[({,|=]|\s\+|\s-(?:%s))\n|\n(?:[{|]|(?:else|elseif|catch|finally|until|param)\b)' % PSH_OPERATORS, re.IGNORECASE)
+RE_PSH_MAY_GO_ON = re.compile(r'[\0)]\.\n')  # a . behind a text or a bracket
 RE_ECHO_TO_FILE = re.compile(r'echo "[^"]*"\s*>')
 RE_VARIABLE = re.compile('(#{(.*?)})', re.DOTALL)
 PREFIX_HASH_LEN = 6
@@ -254,31 +259,67 @@ class AtomicService(BaseService):
 
     @staticmethod
     def _handle_multiline_commands(cmd, executor):
+        texts = []
+
+        def _put_aside(match):
+            """A text in quotes stays as it is, with its line breaks. A comment block, or a ` at the end of a line, is only a space."""
+            if match[0] == '`\n' or match[0].startswith('<#'):
+                return ' '
+            if match[0][0] in '`#':
+                return match[0]
+            texts.append(match[0])
+            return f'\0{len(texts) - 1}\0'
+
+        if executor == 'psh':
+            cmd = RE_PSH_TEXT.sub(_put_aside, cmd)
         command_lines = cmd.strip().split("\n")
         if executor == 'cmd':
             return ' && '.join(AtomicService._remove_dos_comment_lines(command_lines))
         else:
-            return AtomicService._concatenate_shell_commands(AtomicService._remove_shell_comments(command_lines,
-                                                                                                  executor), executor)
+            joined = AtomicService._concatenate_shell_commands(AtomicService._remove_shell_comments(command_lines, executor), executor)
+            return re.sub('\0([0-9]+)\0', lambda match: texts[int(match[1])], joined)
 
     @staticmethod
     def _concatenate_shell_commands(command_lines, executor='sh'):
         """Concatenate multiple shell command lines. The ; character won't be added at the end of each command if the
-        command line ends in "then" or "do" or already ends with a ; character, or if a PowerShell statement goes on in
-        the next line.
+        command line ends in "then" or "do", is an "else" or already ends with a ; character, or if a PowerShell statement
+        goes on in the next line.
         Whitespace-only lines are skipped to avoid producing stray ';' separators."""
         to_concat = []
         non_empty_lines = [cmd for cmd in command_lines if cmd.strip()]
         num_lines = len(non_empty_lines)
+        separators = AtomicService._powershell_separators(non_empty_lines) if executor == 'psh' else ['; '] * num_lines
         for index, cmd in enumerate(non_empty_lines):
             to_concat.append(cmd)
-            if re.search(r'do\s*$', cmd) or re.search(r'then\s*$', cmd) or re.search(r';\s*$', cmd):
+            if re.search(r'do\s*$', cmd) or re.search(r'then\s*$', cmd) or re.search(r'(^|;)\s*else\s*$', cmd) or re.search(r';\s*$', cmd):
                 if not re.search(r'\s+$', cmd):
                     to_concat.append(' ')
             elif index < num_lines - 1:
-                goes_on = executor == 'psh' and RE_PSH_GOES_ON.search('\n'.join(non_empty_lines[index:index + 2]))
-                to_concat.append(' ' if goes_on else '; ')
+                to_concat.append(separators[index])
         return ''.join(to_concat)
+
+    @staticmethod
+    def _powershell_separators(lines):
+        """
+        Return what stands behind each line of PowerShell when it is joined with the next one: a ; if a statement ends there,
+        a space if it goes on. Where that depends on more than the two lines, the line break stays.
+        :param lines: Lines of the command, without comments and without texts in quotes
+        """
+        separators, opened, closed, start = [], [], '', ''
+        for line, following in zip(lines, lines[1:]):
+            for bracket in RE_PSH_BRACKET.findall(start + line):
+                if bracket in ')}':
+                    closed = opened.pop() if opened else ''
+                elif bracket[0] != '`':
+                    opened.append(bracket.lower())
+            start = 'do ' if re.search(r'\bdo\s*$', line, re.IGNORECASE) else ''
+            pair = f'{line.rstrip()}\n{following.lstrip()}'
+            ends_loop = closed.startswith('do') and re.search(r'}\nwhile\b', pair, re.IGNORECASE)
+            if opened[-1:] == ['('] or ends_loop or RE_PSH_GOES_ON.search(pair):
+                separators.append(' ')
+            else:
+                separators.append('\n' if RE_PSH_MAY_GO_ON.search(pair) else '; ')
+        return separators
 
     @staticmethod
     def _remove_dos_comment_lines(command_lines):
@@ -443,7 +484,8 @@ class AtomicService(BaseService):
                 elif prereq.startswith('Write-Host'):
                     self.log.debug(f'Try to satisfy: {prereq.split("Write-Host ")[1]}')
             raise ExtractionError
-        if prereq_type not in LINKS.get(exec_type, ()):
+        one_line = '\n' not in prereq_test + prereq
+        if prereq_type not in LINKS.get(exec_type, ()) or (exec_type == 'cmd' and not one_line):
             self.log.warning(f'Unable to deduce a way to link a {prereq_type} prereq and a {exec_type} ability. '
                              f'Defaulting to just the ability - this may cause the produced ability to behave '
                              f'unexpectedly.')

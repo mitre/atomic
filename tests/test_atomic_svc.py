@@ -282,13 +282,59 @@ class TestHandleMultilineCommands:
             f"Unexpected consecutive semicolons with only whitespace between them in: {result!r}"
         assert 'ip neighbour show' in result
 
-    @pytest.mark.parametrize('word', ['else', 'elseif ($b)', 'catch', 'finally', 'ELSE'])
-    def test_handle_multiline_command_powershell_statement_on_two_lines(self, word):
-        """In PowerShell, a ; in front of these words or behind an else would end the statement."""
-        assert AtomicService._handle_multiline_commands(f'x {{ 1 }}\n  {word} {{ 2 }}\n3', 'psh') == f'x {{ 1 }}   {word} {{ 2 }}; 3'
-        assert AtomicService._handle_multiline_commands('if ($a) { 1 } else\n{ 2 }\n3', 'psh') == 'if ($a) { 1 } else { 2 }; 3'
-        assert AtomicService._handle_multiline_commands('elsewhere\ncatchall', 'psh') == 'elsewhere; catchall'
-        assert AtomicService._handle_multiline_commands('if a; then b\nelse c\nfi', 'sh') == 'if a; then b; else c; fi'
+    @pytest.mark.parametrize('commands, want', [
+        ('if ($a)\n{ 1 }\nelseif ($b)\n{ 2 }\nELSE\n{ 3 }\n4', 'if ($a) { 1 } elseif ($b) { 2 } ELSE { 3 }; 4'),
+        ('try\n{\n1\n} catch [A] {\n2\n}\ncatch {\n3\n}\nfinally {\n4\n}\n5', 'try { 1; } catch [A] { 2; } catch { 3; } finally { 4; }; 5'),
+        ('do {\n1\n}\nwhile ($a)\n2', 'do { 1; } while ($a); 2'),
+        ('do\n{ if ($a) { 1 }\n}\nuntil ($b)\n2', 'do { if ($a) { 1 }; } until ($b); 2'),
+        ('DO\n{\n1\n}\nWHILE ($a)\n2', 'DO { 1; } WHILE ($a); 2'),
+        ('function F\n{\n[CmdletBinding()]\nparam (\n[Parameter()]\n[string]$a,\n$b\n)\n1\n}\nF', 'function F { [CmdletBinding()] param ( [Parameter()] [string]$a, $b ); 1; }; F'),
+        ('$a = @{\nb = 1\nc = @(\n1\n2\n)\n}\n3', '$a = @{ b = 1; c = @( 1; 2; ); }; 3'),
+        ('$a = $(\n1\n2\n)\n3', '$a = $( 1; 2; ); 3'),
+        ('a (\n$b.c(\n1\n)\n)\n2', 'a ( $b.c( 1 ) ); 2'),
+        ('a ($b `{\n+ 1\n)\n2', 'a ($b `{ + 1 ); 2'),
+        ('a |\nb\n| c\n1', 'a | b | c; 1'),
+        ('$a =\n1,\n2 +\n3\n4', '$a = 1, 2 + 3; 4'),
+        ('a `\n-b `\n-c\n1', 'a -b -c; 1'),
+        ('<# it\'s\n# one #>\n1 # don\'t\n2 # don\'t\n3', '1; 2; 3'),
+    ])
+    def test_a_powershell_statement_on_several_lines_stays_whole(self, commands, want):
+        """There is no ; inside of a statement, and one behind it."""
+        assert re.sub(' +', ' ', AtomicService._handle_multiline_commands(commands, 'psh')) == want
+
+    @pytest.mark.parametrize('operator', [
+        '-and', '-or', '-xor', '-not', '-eq', '-ne', '-gt', '-ge', '-lt', '-le', '-like', '-notlike', '-match', '-notmatch', '-contains',
+        '-notcontains', '-in', '-notin', '-replace', '-split', '-join', '-ceq', '-IMATCH', '+', '=', '|', ','
+    ])
+    def test_a_powershell_statement_goes_on_behind_an_operator(self, operator):
+        assert AtomicService._handle_multiline_commands(f'$a {operator}\n$b\n1', 'psh') == f'$a {operator} $b; 1'
+
+    @pytest.mark.parametrize('line, following', [
+        ('elsewhere', 'catchall'), ('if ($a) { 1 }', 'while ($b) { 2 }'), ('a 1', 'while ($b) { 2 }'), ('do { 1 } until ($a)', 'while ($b) { 2 }'),
+        ('$a++', '2'), ('a -Force', '2'), ('a -Brand', '2'), ('a *', '2'), ('a.', '2'), ('a "(" \'{\' `( `{', '2'), ('$a[0]', '[int]$b = 1'), ('a ${b}', '(c)')
+    ])
+    def test_a_powershell_statement_ends_with_its_line(self, line, following):
+        assert AtomicService._handle_multiline_commands(f'{line}\n{following}', 'psh') == f'{line}; {following}'
+
+    @pytest.mark.parametrize('text', [
+        '@"\n  if (1) {\n\n # no comment\n  it\'s 3" ; #> <#\n}\n"@', "@' \nit's 3\n# 1\n'@", '@"\n"@', "'one\n  # two\n\n(three'", '"one `"\n""two"" # $(3)\n{"',
+    ])
+    def test_a_powershell_text_on_several_lines_stays_as_it_is(self, text):
+        """The lines of a text are no commands: nothing is put between them, and nothing is left out."""
+        assert AtomicService._handle_multiline_commands(f'a\n$b = {text}\nc {text} # d\ne', 'psh') == f'a; $b = {text}; c {text}; e'
+
+    def test_a_line_break_stays_behind_a_dot(self):
+        """What a . behind a text means depends on the line break, so the text of the file stays."""
+        assert AtomicService._handle_multiline_commands('a "b".\nc\nd', 'psh') == 'a "b".\nc; d'
+
+    @pytest.mark.parametrize('commands, want', [
+        ('if false\nthen\n  echo 1\nelse\n  echo 2\nfi\necho 3', '2\n3\n'), ('if false; then echo 1; else\necho 2\nfi', '2\n'),
+        ('echo or else\necho 2', 'or else\n2\n'), ('for i in 1 2\ndo\n  echo $i\ndone', '1\n2\n'),
+    ])
+    def test_a_statement_of_sh_on_several_lines_runs(self, commands, want):
+        joined = AtomicService._handle_multiline_commands(commands, 'sh')
+        assert '\n' not in joined
+        assert subprocess.run(['sh', '-c', joined], capture_output=True, text=True).stdout == want
 
     def test_whitespace_only_lines(self):
         commands = '\n'.join(['cmd1', '   ', 'cmd2'])
@@ -498,6 +544,7 @@ class TestEveryAtomicTestOnDisk:
 
     AT_LEAST = 1614  # automated tests in the repository of August 2024; it only grows
     AT_LEAST_WITH_PREREQS = 502  # those of them with a prereq that can be installed without a person
+    AT_LEAST_IN_POWERSHELL = 1960  # commands, cleanups and parts of a prereq
 
     @pytest.fixture
     def tests_on_disk(self, atomic_svc, monkeypatch):
@@ -531,6 +578,29 @@ class TestEveryAtomicTestOnDisk:
                     wrong += [(file, test['name'], part, name) for name in without_default - still_open]
                     if 'None' in ready and 'None' not in text + ''.join(map(str, filter(None, defaults.values()))):
                         wrong.append((file, test['name'], part, 'None'))
+        assert wrong == []
+
+    async def test_every_powershell_text_stays_whole(self, atomic_svc, tests_on_disk):
+        """Joining the lines loses nothing, leaves every text on several lines as it is and puts no ; where a statement goes on."""
+        separator_inside = re.compile(r'[({,|=]\s*;|;\s*(?:[{|]|(?:else|elseif|catch|finally|until|param)\b)|\bparam\s*\([^()]*;', re.IGNORECASE)
+        found, wrong = 0, []
+        for file, test in tests_on_disk:
+            executor = test['executor']
+            prereqs = [part for dependence in test.get('dependencies') or [] for part in (dependence.get('prereq_command'), dependence.get('get_prereq_command'))]
+            texts = [executor.get('command'), executor.get('cleanup_command')] if executor['name'] == 'powershell' else []
+            texts += prereqs if (test.get('dependency_executor_name') or executor['name']) == 'powershell' else []
+            for text in filter(None, texts):
+                found += 1
+                joined = AtomicService._handle_multiline_commands(text, 'psh')
+                quoted = [match[0] for match in re.finditer(r'@(["\']) *\n(?:.*\n)*?\1@', text)]
+                code = joined
+                for part in quoted:
+                    code = code.replace(part, '""')
+                code = re.sub(r'"[^"]*"|\'[^\']*\'', '""', code)
+                lost = '#' not in text and re.sub(r'[\s;]', '', joined) != re.sub(r'[\s;]', '', text)
+                if lost or separator_inside.search(code) or any(part not in joined for part in quoted):
+                    wrong.append((file, test['name'], text))
+        assert found >= self.AT_LEAST_IN_POWERSHELL
         assert wrong == []
 
     async def test_a_command_starts_with_the_prereqs_of_its_test(self, atomic_svc, tests_on_disk):
@@ -982,7 +1052,7 @@ def shells_of(command, executor):
         quote = '[\'\u2018\u2019\u201a\u201b]'
         starts = '|'.join(re.escape(start) for start in OWN_SHELL.values())
         form = re.sub(f'({starts}) {quote}((?:{quote}{{2}}|(?!{quote}).)*){quote}',
-                      lambda m: number(f'{m[1]} {quoted_by_powershell(re.sub(f"({quote}){quote}", lambda q: q[1], m[2]))}'), command)
+                      lambda m: number(f'{m[1]} {quoted_by_powershell(re.sub(f"({quote}){quote}", lambda q: q[1], m[2]))}'), command, flags=re.DOTALL)
     else:
         starts = '|'.join(re.escape(start) for start in OWN_SHELL.values())
         form = re.sub(f'({starts}) ' + r"""((?:'[^']*'|"[^"]*"|[^\s;|&'"])+)""", lambda m: number(m[0]), command)
@@ -1045,6 +1115,16 @@ class TestPrereqFormater:
         check, install = f'exit 1 {text}', f'{text} install'
         command = await atomic_svc._prereq_formater(check, install, shell, executor, 'the_command')
         assert shells_of(command, executor) == (FORM[executor](1), [(shell, check), (shell, install)])
+
+    @pytest.mark.parametrize('executor, shell', LINKED)
+    async def test_a_line_break_in_a_text_of_a_prereq(self, atomic_svc, caplog, executor, shell):
+        """The shell of the prereq gets it. A command of cmd would end there, so in front of one the prereq is left out with a warning."""
+        install = 'say "one\n two"'
+        command = await atomic_svc._prereq_formater(self.CHECK, install, shell, executor, 'the_command')
+        if executor == 'cmd':
+            assert (command, len(caplog.records)) == ('the_command', 1)
+        else:
+            assert shells_of(command, executor) == (FORM[executor](1), [(shell, self.CHECK), (shell, install)])
 
     async def test_each_pair_of_executors_has_its_prereq_or_a_warning(self, atomic_svc, caplog):
         """A test can name any executor for its command, and any other or none for its prereqs."""
