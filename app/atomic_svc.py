@@ -12,6 +12,7 @@ from subprocess import DEVNULL, PIPE, CalledProcessError, run
 
 from app.utility.base_world import BaseWorld
 from app.utility.base_service import BaseService
+from plugins.atomic.app.atomic_inputs import RE_VARIABLE, with_variables
 from plugins.atomic.app.atomic_library import LibraryError, LibraryOnTarget
 
 PLATFORMS = dict(windows='windows', macos='darwin', linux='linux')
@@ -43,7 +44,6 @@ RE_PSH_LONE_QUOTE = re.compile('(?<!`)["\'\u2018-\u201e]')
 PSH_CODE = r'''"[^"]*"|'[^']*'|[^()"']'''  # inside of $( ), apart from more brackets
 RE_PSH_IN_TEXT = re.compile(r'(?P<code>\$\((?:%s|\((?:%s|\((?:%s)*\))*\))*\))|(?P<open>\$\()|(?P<line>`?\n)|(?P<tick>`.)|(?P<quote>["\u201c\u201d\u201e])' % ((PSH_CODE,) * 3))
 RE_PRINTS = re.compile(r'\s*(?:(?:echo|write-host|write-output|exit)(?![\w-])[^<>|&(]*)?', re.IGNORECASE)  # a command that only prints a text
-RE_VARIABLE = re.compile('(#{(.*?)})', re.DOTALL)
 PREFIX_HASH_LEN = 6
 FOLDER_ID_LEN = 8
 
@@ -470,7 +470,8 @@ class AtomicService(BaseService):
         Return True if an ability was saved.
         """
         ability_id = self._ability_id(test)
-        test = dict(test, ability_id=ability_id)
+        test, variables = with_variables(entries, test)
+        test['ability_id'] = ability_id
 
         tactics_li = self.technique_to_tactics.get(entries['attack_technique'], ['redcanary-unknown'])
         tactic = 'multiple' if len(tactics_li) > 1 else tactics_li[0]
@@ -498,6 +499,11 @@ class AtomicService(BaseService):
                 if executor == 'psh':
                     data['platforms'][platform][executor]['parsers'] = {'plugins.atomic.app.parsers.atomic_powershell':
                                                                         [{'source': 'validate_me'}]}
+
+        used = json.dumps(data['platforms'])
+        needed = [f'- {name}: {text}' for name, text in variables.items() if '#{%s}' % name in used]
+        if needed:
+            data['description'] = '\n'.join([(test['description'] or '').rstrip(), '', 'Needs a value for:', *needed]).lstrip()
 
         if data['platforms']:  # this might be empty, if so there's nothing useful to save
             d = os.path.join(self.data_dir, 'abilities', tactic)

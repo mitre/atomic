@@ -8,9 +8,11 @@ import pytest
 import yaml
 from collections import defaultdict
 
-from app.atomic_svc import EXECUTORS
+from app.atomic_svc import EXECUTORS, RE_VARIABLE
 
 PAW = '#{paw}'  # the one variable of Caldera itself that the plugin writes into a command
+OWN_VARIABLE = re.compile(r'atomic\.[\w.-]+')
+SHOWN_AS_EXAMPLE = re.compile(r'(?i)[\\/]path[\\/]to[\\/]|@(?:contoso|example|yourdomain)\.|\bReplaceWith|(?<![$\w])domain\\\\?\w')
 
 
 def entry(tests, technique='T1234'):
@@ -72,6 +74,11 @@ def problems_of(ability):
         copied = re.findall(r'(?:copy /y|Copy-Item -Force|cp) ["\']?([0-9a-f]{6}_[^"\']+?)["\']? ["\']?(?:C:|/tmp)', command)
         if sorted(payloads) != sorted(set(copied)):
             wrong.append('a payload that is not put in its place')
+        in_command, in_cleanup = ({name for _, name in RE_VARIABLE.findall(text)} - {'paw'} for text in (command, cleanup))
+        wrong += [f'a variable without the name of the plugin: {name}' for name in in_command | in_cleanup if not OWN_VARIABLE.fullmatch(name)]
+        wrong += [f'a variable that is not explained: {name}' for name in in_command | in_cleanup if f'{name}:' not in ability['description']]
+        if SHOWN_AS_EXAMPLE.search(whole):
+            wrong.append('a value that is only an example')
         if executor == 'cmd' and len(command) > 8191:
             wrong.append('a command that cmd does not take')
         folder = re.search(r'(?:C:\\|/tmp/)caldera-#{paw}[\\/](?!ExternalPayloads)[^\\/"\']+', command)
@@ -185,6 +192,86 @@ class TestLibraryPaths:
             shutil.rmtree(base, ignore_errors=True)
 
 
+class TestMadeUpInputs:
+    """An input with nothing but an example is a variable. One that works as it is stays filled in."""
+
+    @pytest.mark.parametrize('name, value', [
+        ('script', '/path/to/script'), ('file', 'C:\\path\\to\\file.txt'), ('tool', 'C:\\Path\\Tool.exe'), ('domain', 'target.example.com'),
+        ('user', 'jonh@contoso.com'), ('user_name', 'DOMAIN\\Administrator'), ('mail', 'someone@yourdomain.com'), ('account_id', 'XXXXXXXX'),
+        ('hook', 'https://hooks.example/ReplaceWithYourKey'), ('remote_host', 'victim-host'), ('computer_name', 'computer1'), ('dc', '10.0.1.14'),
+        ('source', '[User specified]'), ('image_id', 'ami-12345678'), ('ntlm', 'cc36not0a0hash'), ('domain', 'example'),
+        ('project-id', 'some-project-1'), ('token', None), ('server', None), ('payload', None)
+    ])
+    async def test_an_example_is_a_variable(self, convert, name, value):
+        ability, = await convert(make_test('a', f'use #{{{name}}}', inputs={name: value}, cleanup=f'undo #{{{name}}}'))
+        (_, _, command, cleanup, _), = parts_of(ability)
+        assert (command, cleanup) == (f'use #{{atomic.T1234.{name}}}', f'undo #{{atomic.T1234.{name}}}')
+        assert problems_of(ability) == [] and (value is None or value in ability['description'])
+
+    @pytest.mark.parametrize('name, value', [
+        ('file', '/tmp/file.txt'), ('file', '%TEMP%\\file.txt'), ('user', '$env:USERNAME'), ('host', 'localhost'), ('host', '127.0.0.1'), ('ip', '8.8.8.8'),
+        ('key', 'HKCU:\\Software\\Test'), ('user_name', 'art-user'), ('password', 'P@ssw0rd1'), ('url', 'https://example.com/'), ('remote_url', 'https://github.com/a/b'),
+        ('file', '/tmp/victim.test'), ('path', '/etc/passwd'), ('template', '/tmp/art.XXXXXXXX'), ('port', 8080), ('empty', ''), ('note', 'READ_YOUR_FILES.txt'),
+        ('source', 'PathToAtomicsFolder/T1234/src/a.sh')
+    ])
+    async def test_a_value_that_works_stays(self, convert, name, value):
+        ability, = await convert(make_test('a', f'use #{{{name}}}', inputs={name: value}))
+        (_, _, command, _, _), = parts_of(ability)
+        assert [variable for _, variable in RE_VARIABLE.findall(command) if variable != 'paw'] == []
+        assert ability['description'] == 'What it does' and problems_of(ability) == []
+
+    async def test_an_input_that_is_not_needed_is_left_empty(self, convert):
+        ability, = await convert(make_test('a', 'tool #{args} -v', inputs=dict(args=dict(description='Optional arguments', default=None))))
+        assert [command for _, _, command, _, _ in parts_of(ability)] == ['tool  -v']
+
+    async def test_what_belongs_to_a_made_up_account_goes_with_it(self, convert):
+        inputs = dict(host='victim-host', user='art', password='P@ssw0rd1')
+        there, here, new = await convert(
+            make_test('there', 'login #{user}@#{host} #{password}', inputs=inputs),
+            make_test('here', 'login #{user} #{password}', inputs=dict(inputs, host='localhost')),
+            make_test('new', 'add #{host} #{password}', inputs=dict(inputs, password=dict(description='Password of the created user', default='P@ssw0rd1'))))
+        assert [command for ability in (there, here, new) for _, _, command, _, _ in parts_of(ability)] == [
+            'login #{atomic.T1234.user}@#{atomic.T1234.host} #{atomic.T1234.password}', 'login art P@ssw0rd1', 'add #{atomic.T1234.host} P@ssw0rd1']
+
+    async def test_an_example_in_another_value_is_replaced_there(self, convert):
+        inputs = {'project-id': 'some-project-1', 'mail': 'art-account@some-project-1.iam.cloud', 'file': '/tmp/some-project-1'}
+        ability, = await convert(make_test('a', 'use #{mail} #{file} #{name}@#{project-id}', inputs=dict(inputs, name='art-account')))
+        assert [command for _, _, command, _, _ in parts_of(ability)] == [
+            'use art-account@#{atomic.T1234.project-id}.iam.cloud /tmp/some-project-1 art-account@#{atomic.T1234.project-id}']
+
+    async def test_two_tests_share_a_variable_only_if_one_value_can_serve_both(self, convert):
+        first, same, other = await convert(*(make_test(name, 'use #{user} #{password}', inputs=dict(user=user, password='P@ssw0rd1'))
+                                             for name, user in (('first', 'DOMAIN\\one'), ('same', 'DOMAIN\\one'), ('other', 'two@contoso.com'))))
+        elsewhere, = await convert(make_test('elsewhere', 'use #{user}', inputs=dict(user='DOMAIN\\one')), technique='T1235')
+        first, same, other, elsewhere = (next(parts_of(ability))[2] for ability in (first, same, other, elsewhere))
+        assert first == same
+        assert not set(RE_VARIABLE.findall(first)) & set(RE_VARIABLE.findall(other)) and not set(RE_VARIABLE.findall(first)) & set(RE_VARIABLE.findall(elsewhere))
+
+    async def test_an_example_without_an_input(self, convert):
+        ability, = await convert(make_test('a', 'cat /path/to/* > /tmp/x\ncloud --subnet-id subnet-XXXXXXXXXXXX\nmktemp /tmp/art-XXXXXXXX', cleanup='rm /path/to/*'))
+        (_, _, command, cleanup, _), = parts_of(ability)
+        assert (command, cleanup) == ('cat #{atomic.T1234.path_to} > /tmp/x; cloud --subnet-id #{atomic.T1234.subnet}; mktemp /tmp/art-XXXXXXXX', 'rm #{atomic.T1234.path_to}')
+        assert problems_of(ability) == []
+
+    async def test_an_example_in_a_prerequisite_is_the_same_variable(self, convert):
+        ability, = await convert(make_test('a', 'cat /path/to/x', dependencies=[prereq('test -f /path/to/x || exit 1', 'touch /path/to/x')]))
+        command = next(parts_of(ability))[2]
+        assert command.count('#{atomic.T1234.path_to_x}') == 3 and problems_of(ability) == []
+
+    async def test_a_private_address_stays_in_a_scan(self, convert):
+        scan, other = await convert(*(make_test(name, 'use #{host}', inputs=dict(host='192.168.1.1')) for name in ('Scan the ports', 'other')))
+        assert [next(parts_of(ability))[2] for ability in (scan, other)] == ['use 192.168.1.1', 'use #{atomic.T1234.host}']
+
+    async def test_a_variable_has_no_sign_with_a_meaning_for_core(self, convert):
+        """Core reads what stands in [ ] as a limit."""
+        ability, = await convert(make_test('a', 'use #{the [first] user}', inputs={'the [first] user': 'DOMAIN\\user'}))
+        assert next(parts_of(ability))[2] == 'use #{atomic.T1234.the__first__user}'
+
+    async def test_the_id_of_an_ability_is_that_of_its_test(self, convert):
+        ability, = await convert(make_test('a', 'use #{user}', inputs=dict(user='DOMAIN\\user')))
+        assert ability['id'] == '657600adf7babfcb908c2b1074e01262'
+
+
 class TestWholeLibrary:
     """Looks at every ability of a library for the kinds of problems, not at single tests."""
 
@@ -198,7 +285,7 @@ class TestWholeLibrary:
 
     async def test_a_small_library(self, atomic_svc, tmp_path, library):
         """Every kind of value and path, in every shell and in every part of a test."""
-        values = ['PathToAtomicsFolder/T1234/src', '$env:PathToAtomicsFolder\\T1234\\bin\\Tool.exe',
+        values = ['/path/to/x', 'DOMAIN\\user', None, 'PathToAtomicsFolder/T1234/src', '$env:PathToAtomicsFolder\\T1234\\bin\\Tool.exe',
                   'PathToAtomicsFolder\\..\\ExternalPayloads\\a.exe', '%PathToAtomicsFolder%\\T1234\\src\\*', '/tmp/x']
         tests = []
         for shell, part, value, quote in itertools.product(EXECUTORS, range(4), values, ['', '"', "'"]):
