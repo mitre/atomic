@@ -32,7 +32,7 @@ RE_EVERYWHERE = re.compile('root|administrator|admin|system|guest', re.IGNORECAS
 # An example that stands in a command and not in an input. The X behind mktemp are no example.
 RE_EXAMPLE_IN_COMMAND = re.compile(r'(?i:(?<![\w}.:/\\])(?:[a-z]:)?[/\\]path[/\\]to(?:[/\\][\w.*-]*)*)|\b[a-z]+-X{6,}\b')
 
-SHORTEST_EXAMPLE = 6  # letters; a shorter one is found in other words by chance
+RE_DISTINCT = re.compile(r'(?=.*[\W\d_]).{6,}')  # an example that no other value holds by chance, as a plain word can be
 
 # What an input is, told by the last word of its name
 COMPUTER = {'host', 'hostname', 'computer', 'machine', 'server', 'dc', 'controller', 'ip', 'address', 'target', 'node'}
@@ -130,7 +130,7 @@ def _meaning(test, name):
 def _fill_in(value, examples):
     """Return a value with the variable for each example that stands in it as a whole word: name@made-up-project keeps the name."""
     for example, variable in examples.items():
-        if len(example) >= SHORTEST_EXAMPLE:
+        if RE_DISTINCT.fullmatch(example):
             value = variable.join(re.split(r'(?<![\w/\\-])%s(?![\w-])' % re.escape(example), value))
     return value
 

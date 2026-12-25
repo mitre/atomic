@@ -242,6 +242,11 @@ class TestMadeUpInputs:
         assert [command for _, _, command, _, _ in parts_of(ability)] == [
             'use art-account@#{atomic.T1234.project-id}.iam.cloud /tmp/some-project-1 art-account@#{atomic.T1234.project-id}']
 
+    async def test_an_input_with_the_same_word_as_an_example_stays(self, convert):
+        """The passphrase of a local file is not the user on another computer, also if the library calls both the same."""
+        ability, = await convert(make_test('a', 'lock #{password} | login #{user}@#{domain}', inputs=dict(password='atomic', user='atomic', domain='target.example.com')))
+        assert next(parts_of(ability))[2] == 'lock atomic | login #{atomic.T1234.user}@#{atomic.T1234.domain}'
+
     async def test_two_tests_share_a_variable_only_if_one_value_can_serve_both(self, convert):
         first, same, other = await convert(*(make_test(name, 'use #{user} #{password}', inputs=dict(user=user, password='P@ssw0rd1'))
                                              for name, user in (('first', 'DOMAIN\\one'), ('same', 'DOMAIN\\one'), ('other', 'two@contoso.com'))))
