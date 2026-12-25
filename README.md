@@ -76,8 +76,8 @@ After clicking yes, it will then take some time for the abilities to complete re
 - ART tests are not full adversary attack chains/ emulations.
 - Some ART tests are incomplete.
 - The files of the Atomic Red Team repository that a test names are payloads of the ability. A folder brings all its files, and a test that names a folder with more than 50 files is left out, with a warning in the log. A file that cannot be read, or a link that leads out of the repository, is not sent; the log has a warning.
-- A test that cannot be read is left out, and the log has a warning with its name. The log also has a warning if a test names a file of the repository in a way that the plugin does not understand. The file is then not a payload.
-- A value for a variable is escaped by Caldera for the shell of the ability. In a text in quotes, or in a prerequisite that runs in another shell, a value with spaces or quotes can arrive changed.
+- A test that cannot be read is left out, and the log has a warning with its name. The same happens to a test whose command or cleanup has the signs `]}` anywhere behind a variable, because Caldera reads that as a limit of the variable and could not plan the operation. The log also has a warning if a test names a file of the repository in a way that the plugin does not understand: with a path that it cannot follow, or with the technique (`T1234`) and the name of the file as two separate texts. The file is then not a payload. A file whose name the test puts together in another way gets no warning.
+- Caldera escapes spaces, quote marks and special signs such as `$`, `#`, `@`, `%` or `?` in a value for a variable; which signs, depends on the shell. In a text in quotes, or in a prerequisite that runs in another shell, the escape signs can stay in the value: `lab pc` can arrive as `lab\ pc`. This matters for passwords. A quote mark can also end a prerequisite too early, and then the whole ability fails. Letters, digits and the signs `. _ - / :` always arrive as they are.
 
 ## Files on the target:
 
@@ -90,9 +90,11 @@ After clicking yes, it will then take some time for the abilities to complete re
 
 The ability copies its payloads there before anything else, and its cleanup removes its own folder. In cmd and PowerShell the folder stays if the cleanup of the test itself ends early with `exit`. `ExternalPayloads` stays, so that nothing is downloaded twice; delete it when you are done. The user of the agent needs the right to write there.
 
+The description of an ability is the text of the test. Where it mentions `PathToAtomicsFolder`, it means the folder of the ability.
+
 ## Values that you have to give:
 
-Some tests come with a value that is only an example, such as `/path/to/script`, `target.example.com` or `DOMAIN\user`, or with none. Such a value is a variable of the ability, for example `#{atomic.T1105.remote_host}`. The description of the ability lists its variables under "Needs a value for", with the example of the test. Add a fact with the same name (`atomic.T1105.remote_host`) and your value to the fact source of the operation. Without a value the ability does not run. Give the value before the operation starts: once the planner has no more steps, a new value does not start the ability any more. A default that works as it is, such as a file in `/tmp`, stays filled in.
+Some tests come with a value that is only an example, such as `/path/to/script`, `target.example.com` or `DOMAIN\user`, or with none. Such a value is a variable of the ability, for example `#{atomic.T1105.remote_host}`. The description of the ability lists its variables under "Needs a value for", with the example of the test. Add a fact with the same name (`atomic.T1105.remote_host`) and your value to the fact source of the operation. Without a value the ability does not run. The report of the operation then only says that a fact is missing; the steps of the operation (`/api/v2/operations/<id>/steps`) name it. Give the value before the operation starts: once the planner has no more steps, a new value does not start the ability any more. A default that works as it is, such as a file in `/tmp`, stays filled in.
 
 Tests of one technique share a variable if they have the same input with the same example. For a password, the account and the computer of the test must also be the same. Otherwise the name ends with a number.
 
@@ -100,11 +102,16 @@ The numbers follow the order of the tests in the repository. After an import of 
 
 ## Import the tests again:
 
-The tests are imported only once. A server that has them already keeps the old abilities after an update of this plugin. To import them again:
+The tests are imported only once. A server that has them already keeps the old abilities after an update of this plugin. They are in two places: in the folder `plugins/atomic/data/abilities` and in the saved state of Caldera. If you only delete the folder, every old ability whose test has changed since then comes back beside the new one. So Caldera has to start once without the plugin:
 
-1. Stop Caldera.
+1. Stop Caldera as usual, so that it saves its state.
 2. If you changed abilities of this plugin, keep a copy of `plugins/atomic/data/abilities`: your changes are in there.
 3. Delete the folder `plugins/atomic/data/abilities`.
-4. Start Caldera. The import takes a while.
+4. Take the line `- atomic` out of the `plugins:` list in your settings file (`conf/local.yml`, or `conf/default.yml` if you start Caldera with `--insecure`).
+5. Start Caldera, wait until it is ready, and stop it again. This removes the old abilities from the saved state.
+6. Put the line `- atomic` back and start Caldera. The import takes a while.
+7. Make your own changes again in the new abilities. A file from your copy would bring the old command back.
 
-An ability keeps its id if its test did not change, so adversary profiles find it again.
+This needs the version of Caldera that comes with this version of the plugin; an older one keeps the abilities of a plugin that is not in the list.
+
+An ability keeps its id if its test did not change, so adversary profiles find it again. If the test did change, the ability has a new id: add it to your profiles again.
