@@ -10,6 +10,7 @@ from collections import defaultdict
 
 from app.atomic_svc import EXECUTORS, RE_VARIABLE
 
+REPOSITORY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'atomic-red-team')
 PAW = '#{paw}'  # the one variable of Caldera itself that the plugin writes into a command
 OWN_VARIABLE = re.compile(r'atomic\.[\w.-]+')
 SHOWN_AS_EXAMPLE = re.compile(r'(?i)[\\/]path[\\/]to[\\/]|@(?:contoso|example|yourdomain)\.|\bReplaceWith|(?<![$\w])domain\\\\?\w')
@@ -283,6 +284,8 @@ class TestMadeUpInputs:
 class TestWholeLibrary:
     """Looks at every ability of a library for the kinds of problems, not at single tests."""
 
+    AT_LEAST = 1614  # automated tests in the library of August 2024; it only grows
+
     @staticmethod
     async def look_at(atomic_svc, tmp_path, repository):
         atomic_svc.data_dir, atomic_svc.payloads_dir, atomic_svc.repo_dir = str(tmp_path / 'data'), str(tmp_path / 'payloads'), str(repository)
@@ -304,3 +307,9 @@ class TestWholeLibrary:
         (library / 'atomics' / 'T1234' / 'T1234.yaml').write_text(yaml.dump(entry(tests)))
         abilities, problems = await self.look_at(atomic_svc, tmp_path, library)
         assert len(abilities) == len(tests) and problems == set()
+
+    async def test_the_library_on_disk(self, atomic_svc, tmp_path):
+        if not glob.glob(os.path.join(REPOSITORY, 'atomics', 'T*', 'T*.yaml')):
+            pytest.skip('Atomic Red Team was not downloaded')
+        abilities, problems = await self.look_at(atomic_svc, tmp_path, REPOSITORY)
+        assert len(abilities) >= self.AT_LEAST and problems == set()

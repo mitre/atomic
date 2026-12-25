@@ -615,7 +615,7 @@ class TestEveryAtomicTestOnDisk:
     async def test_every_powershell_text_stays_whole(self, atomic_svc, tests_on_disk):
         """The joined lines are one line. Nothing is lost, every text on several lines means the same, and no ; is where a statement goes on."""
         separator_inside = re.compile(r'[({,|=]\s*;|;\s*(?:[{|]|(?:else|elseif|catch|finally|until|param)\b)|\bparam\s*\([^()]*;', re.IGNORECASE)
-        quoted_or_comment = re.compile(r"""@(["']) *\n(?:.*\n)*?\1@|'[^']*'|"[^"]*"|(?:^|\s)#(?!{).*""")
+        quoted_or_comment = re.compile(r"""@(["']) *\n(?:.*\n)*?\1@|'[^']*'|"(?:`.|[^"`])*"|(?:^|\s)#(?!{).*""")
         text_or_comment = re.compile(r"""'[^']*'|"(?:`.|[^"`])*"|<#[\s\S]*?#>|(?:^|[\s;])#(?!{).*""", re.MULTILINE)
         found, wrong = 0, []
         for file, test in tests_on_disk:
