@@ -5,7 +5,6 @@ import types
 import logging
 import pytest
 import yaml
-from unittest.mock import MagicMock, AsyncMock, patch
 from collections import defaultdict
 
 # ---------------------------------------------------------------------------
@@ -94,12 +93,6 @@ _base_parser_mod.BaseParser = BaseParser
 _base_parser_mod.PARSER_SIGNALS_FAILURE = PARSER_SIGNALS_FAILURE
 sys.modules['app.utility.base_parser'] = _base_parser_mod
 
-# -- app.service.auth_svc --
-_auth_svc_mod = types.ModuleType('app.service.auth_svc')
-_auth_svc_mod.for_all_public_methods = lambda fn: lambda cls: cls
-_auth_svc_mod.check_authorization = MagicMock()
-sys.modules['app.service.auth_svc'] = _auth_svc_mod
-
 # -- plugin namespace stubs --
 _plugins = types.ModuleType('plugins')
 _plugins.__path__ = []
@@ -121,16 +114,13 @@ sys.modules['plugins.atomic.app.parsers'] = _plugins_atomic_app_parsers
 # Now import the real plugin modules
 # ---------------------------------------------------------------------------
 from app.atomic_svc import AtomicService  # noqa: E402
-from app.atomic_gui import AtomicGUI  # noqa: E402
 from app.parsers.atomic_powershell import Parser as AtomicPowershellParser  # noqa: E402
 
 # Register under plugins.atomic namespace too
 import app.atomic_svc as _real_atomic_svc
-import app.atomic_gui as _real_atomic_gui
 import app.parsers.atomic_powershell as _real_atomic_parser
 
 sys.modules['plugins.atomic.app.atomic_svc'] = _real_atomic_svc
-sys.modules['plugins.atomic.app.atomic_gui'] = _real_atomic_gui
 sys.modules['plugins.atomic.app.parsers.atomic_powershell'] = _real_atomic_parser
 
 # ---------------------------------------------------------------------------
