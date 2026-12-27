@@ -12,6 +12,7 @@ import sys
 import pytest
 import yaml
 from collections import defaultdict
+from pathlib import Path
 
 import app.atomic_svc as atomic_svc_module
 import hook
@@ -80,7 +81,7 @@ def convert(atomic_svc, tmp_path, library):
 
 def saved_abilities(atomic_svc):
     """Return the abilities that were saved. Each one also has the folder of the library from which it was made."""
-    return [dict(yaml.safe_load(open(file, encoding='utf-8'))[0], library=os.path.join(atomic_svc.repo_dir, 'atomics'))
+    return [dict(yaml.safe_load(Path(file).read_text(encoding='utf-8'))[0], library=os.path.join(atomic_svc.repo_dir, 'atomics'))
             for file in glob.glob(f'{atomic_svc.data_dir}/abilities/*/*.yml')]
 
 
@@ -267,7 +268,7 @@ class TestLibraryPaths:
             assert all('the_test' in record.message for record in caplog.records) and caplog.records
         payload, = os.listdir(atomic_svc.payloads_dir)
         payload = os.path.join(atomic_svc.payloads_dir, payload)
-        assert not os.path.islink(payload) and open(payload).read() == 'echo content of src/a.sh\n'
+        assert not os.path.islink(payload) and Path(payload).read_text() == 'echo content of src/a.sh\n'
 
     async def test_the_same_file_twice_is_one_payload(self, convert, library):
         shutil.copy(library / 'atomics' / 'T1234' / 'src' / 'a.sh', library / 'atomics' / 'T1234' / 'bin' / 'a.sh')
@@ -376,7 +377,7 @@ class TestLibraryPaths:
         abilities, _ = await TestWholeLibrary.look_at(atomic_svc, tmp_path, library)
         assert [ability['name'] for ability in abilities] == ['another']
         assert ['the_test' in record.message for record in caplog.records if 'Leaving out' in record.message] == [True]
-        readme = open(os.path.join(os.path.dirname(os.path.dirname(REPOSITORY)), 'README.md'), encoding='utf-8').read()
+        readme = Path(os.path.dirname(os.path.dirname(REPOSITORY)), 'README.md').read_text(encoding='utf-8')
         assert f'more than {MAX_FILES} files' in readme
 
     @pytest.mark.parametrize('broken', [
@@ -691,7 +692,7 @@ class TestOneBrokenPiece:
 
         async def _start():
             await hook.enable({})
-            saved = [yaml.safe_load(open(file, encoding='utf-8')) for file in glob.glob(f'{hook.data_dir}/{ABILITIES}/*/*.yml')]
+            saved = [yaml.safe_load(Path(file).read_text(encoding='utf-8')) for file in glob.glob(f'{hook.data_dir}/{ABILITIES}/*/*.yml')]
             return {str(ability['name']): ability for ability, in saved}
         monkeypatch.setattr('app.atomic_svc.run', git)
         monkeypatch.chdir(tmp_path / 'server')

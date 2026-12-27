@@ -8,9 +8,11 @@ import pytest
 
 TESTS = Path(__file__).resolve().parent
 CALDERA = TESTS.parents[2]
+LOADER = CALDERA / 'app/service/app_svc.py'  # core.py starts the plugin through it
 
 
-@pytest.mark.skipif(not (CALDERA / 'app/service/app_svc.py').is_file(), reason='needs the plugin in the plugins folder of Caldera')
+@pytest.mark.skipif(not LOADER.is_file() or 'def run_plugin_hook(' not in LOADER.read_text(encoding='utf-8'),
+                    reason='needs the plugin in the plugins folder of a Caldera that has AppService.run_plugin_hook')
 def test_addresses(tmp_path):
     run = subprocess.run([sys.executable, '-m', 'pytest', '-q', '--noconftest', '--import-mode=importlib', '--asyncio-mode=auto', '-p', 'no:cacheprovider',
                           f'--rootdir={CALDERA}', f'--basetemp={tmp_path / "on_core"}', str(TESTS / 'addresses_on_core.py')],
