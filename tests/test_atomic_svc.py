@@ -512,6 +512,24 @@ class TestCatchPathToAtomicsFolder:
         # File doesn't exist, so no replacement
         assert payloads == []
 
+    @pytest.mark.parametrize('command, expected', [
+        ('Import-Module "$PathToAtomicsFolder\\T1234\\src\\a.ps1"', 'Import-Module "{a}"'),
+        ("sh -c 'PathToAtomicsFolder/T1234/src/a.ps1'", "sh -c '{a}'"),
+        ('run PathToAtomicsFolder/T1234/src/a.ps1 PathToAtomicsFolder/T1234/src/b.txt', 'run {a} {b}'),
+    ])
+    def test_every_existing_file_is_imported(self, atomic_svc, tmp_path, command, expected):
+        atomic_svc.repo_dir, atomic_svc.payloads_dir = str(tmp_path), str(tmp_path)
+        src = tmp_path / 'atomics' / 'T1234' / 'src'
+        src.mkdir(parents=True)
+        names = {}
+        for key, name in dict(a='a.ps1', b='b.txt').items():
+            (src / name).write_text(name)
+            names[key] = hashlib.md5(name.encode()).hexdigest()[:PREFIX_HASH_LEN] + '_' + name
+        platform = 'windows' if '\\' in command else 'linux'
+        result, payloads = atomic_svc._catch_path_to_atomics_folder(command, platform)
+        assert result == expected.format(**names)
+        assert payloads == [names[key] for key in names if '{%s}' % key in expected]
+
 
 # ============================================================================
 # gen_single_match_tactic_technique (generator)

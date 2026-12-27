@@ -207,24 +207,23 @@ class AtomicService(BaseService):
 
     def _catch_path_to_atomics_folder(self, string_to_analyse, platform):
         """
-        Catch a path to the atomics/ folder in the `string_to_analyse` variable,
-        and handle it in the best way possible. If needed, will import a payload.
+        Catch the paths to the atomics/ folder in the `string_to_analyse` variable,
+        and handle them in the best way possible. If needed, will import payloads.
         """
-        regex = re.compile(r'\$?PathToAtomicsFolder((?:/[^/ \n]+)+|(?:\\[^\\ \n]+)+)')
+        regex = re.compile(r'\$?PathToAtomicsFolder((?:/[^/ \n"\')]+)+|(?:\\[^\\ \n"\')]+)+)')
         payloads = []
-        if regex.search(string_to_analyse):
-            fullpath, path = regex.search(string_to_analyse).group(0, 1)
-            path = self._normalize_path(path, platform)
 
+        def _import_payload(match):
             # take path from index 1, as it starts with /
-            path = os.path.join(self.repo_dir, 'atomics', path[1:])
-
-            if os.path.isfile(path):
-                payload_name = self._handle_attachment(path)
+            path = os.path.join(self.repo_dir, 'atomics', self._normalize_path(match.group(1), platform)[1:])
+            if not os.path.isfile(path):
+                return match.group(0)
+            payload_name = self._handle_attachment(path)
+            if payload_name not in payloads:
                 payloads.append(payload_name)
-                string_to_analyse = string_to_analyse.replace(fullpath, payload_name)
+            return payload_name
 
-        return string_to_analyse, payloads
+        return regex.sub(_import_payload, string_to_analyse), payloads
 
     def _has_reserved_parameter(self, command):
         return any(reserved in command for reserved in Agent.RESERVED)
