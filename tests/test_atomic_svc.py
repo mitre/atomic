@@ -564,7 +564,7 @@ class TestPopulateDictTechniquesTactics:
     @pytest.mark.asyncio
     async def test_populates_mapping(self, atomic_svc, mitre_json_data):
         mock_file = mock_open(read_data=json.dumps(mitre_json_data))
-        with patch('builtins.open', mock_file):
+        with patch('builtins.open', mock_file), patch('os.path.isfile', return_value=True):
             await atomic_svc._populate_dict_techniques_tactics()
 
         assert 'T1016' in atomic_svc.technique_to_tactics
@@ -582,7 +582,7 @@ class TestCloneAtomicRedTeamRepo:
     @pytest.mark.asyncio
     async def test_clone_default_url(self, atomic_svc):
         with patch('os.path.exists', return_value=False), \
-             patch('app.atomic_svc.check_call') as mock_call:
+             patch('app.atomic_svc.run') as mock_call:
             await atomic_svc.clone_atomic_red_team_repo()
             mock_call.assert_called_once()
             args = mock_call.call_args[0][0]
@@ -591,7 +591,7 @@ class TestCloneAtomicRedTeamRepo:
     @pytest.mark.asyncio
     async def test_clone_custom_url(self, atomic_svc):
         with patch('os.path.exists', return_value=False), \
-             patch('app.atomic_svc.check_call') as mock_call:
+             patch('app.atomic_svc.run') as mock_call:
             await atomic_svc.clone_atomic_red_team_repo(repo_url='https://example.com/fork.git')
             args = mock_call.call_args[0][0]
             assert 'https://example.com/fork.git' in args
@@ -600,15 +600,15 @@ class TestCloneAtomicRedTeamRepo:
     async def test_clone_skips_when_exists(self, atomic_svc):
         with patch('os.path.exists', return_value=True), \
              patch('os.listdir', return_value=['some_file']), \
-             patch('app.atomic_svc.check_call') as mock_call:
+             patch('app.atomic_svc.run') as mock_call:
             await atomic_svc.clone_atomic_red_team_repo()
-            mock_call.assert_not_called()
+            assert 'clone' not in [call.args[0][1] for call in mock_call.call_args_list]
 
     @pytest.mark.asyncio
     async def test_clone_runs_when_dir_empty(self, atomic_svc):
         with patch('os.path.exists', return_value=True), \
              patch('os.listdir', return_value=[]), \
-             patch('app.atomic_svc.check_call') as mock_call:
+             patch('app.atomic_svc.run') as mock_call:
             await atomic_svc.clone_atomic_red_team_repo()
             mock_call.assert_called_once()
 
