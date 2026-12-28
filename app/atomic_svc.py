@@ -61,6 +61,7 @@ class ExtractionError(Exception):
 
 
 class AtomicService(BaseService):
+    """Imports the Atomic Red Team library: gets the repository, turns its tests into abilities of Caldera and copies the files that they need to the payloads."""
 
     def __init__(self):
         self.log = self.add_service('atomic_svc', self)
@@ -313,6 +314,11 @@ class AtomicService(BaseService):
             self.log.warning(f'Leaving out {len(broken)} entries of the ATT&CK STIX ({enterprise_attack_path}). The first one: {broken[0]}')
 
     def _handle_attachment(self, attachment_path):
+        """Copy a file of the library into the payloads folder of the plugin. A part of its checksum in the name keeps files with the same name apart.
+
+        :param attachment_path: path of the file, with / between its parts
+        :return: name of the payload
+        """
         # attachment_path must be a POSIX path
         payload_name = os.path.basename(attachment_path)
         # to avoid collisions between payloads with the same name
@@ -329,6 +335,7 @@ class AtomicService(BaseService):
 
     @staticmethod
     def _ability_id(test):
+        """Return the ID of the ability for a test: a checksum of its whole content, so it stays the same until the test changes."""
         return hashlib.md5(json.dumps(test).encode(), usedforsecurity=False).hexdigest()
 
     @staticmethod
@@ -408,6 +415,11 @@ class AtomicService(BaseService):
             return '"%s"' % content.replace('\n', '`n')
 
         def _keep_meaning(match):
+            """Return what takes the place of one special part of the text.
+
+            :param match: match of RE_PSH_IN_TEXT: a line break, a $( ) with code, or a quote; any other match stays as it is
+            :raises ExtractionError: If a $( has no end
+            """
             if match['open']:
                 raise ExtractionError
             if match['line']:
@@ -466,6 +478,7 @@ class AtomicService(BaseService):
         comment = r'#(?!{)'
 
         def _starts_with_comment(line):
+            """Tell if the whole line is a comment. The result is a match or None."""
             return re.match(r'^\s*' + comment, line)
 
         def _remove_escaped_quotes(line):
@@ -495,6 +508,7 @@ class AtomicService(BaseService):
             return False
 
         def _remove_trailing_comment(line):
+            """Return the line without the comment at its end. A # inside of quotes starts no comment."""
             trailing_comment_regex = r'(;|\s)\s*' + comment
             for match in re.finditer(trailing_comment_regex, line):
                 # Check if the trailing comment is actually part of a closed quote group

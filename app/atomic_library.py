@@ -62,6 +62,11 @@ class LibraryOnTarget:
         paths = []
 
         def _place(match):
+            """Return the folder on the target for one mention of the library in the text, and add the library paths behind it to paths.
+
+            :param match: match of RE_LIBRARY in the text
+            :return: the folder, in quotes where PowerShell needs them, with the quote that the match took along
+            """
             external, rest = match['external'] or match['installed_external'], text[match.end():]
             folder = self.external if external else self.folder
             if external:
@@ -141,10 +146,12 @@ class LibraryOnTarget:
         return f'{cleanup}{between}{remove}'
 
     def _on_target(self, path):
+        """Return the place on the target of a path in the library. The path has / between its parts, and the result has the sign of the target system."""
         return self.sign.join([self.folder, *filter(None, path.split('/'))])
 
     @staticmethod
     def _quoted_for_psh(text):
+        """Return a text in single quotes for PowerShell, with each quote inside of it doubled."""
         return "'%s'" % text.replace("'", "''")
 
     def _files_named_in(self, text):

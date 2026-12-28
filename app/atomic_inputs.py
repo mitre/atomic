@@ -74,6 +74,12 @@ def with_variables(entries: dict, test: dict) -> tuple[dict, dict[str, str]]:
             inputs[name] = dict(details, default=_fill_in(details['default'], examples))
 
     def _in_commands(part, keys):
+        """Put variables in the place of the examples that stand directly in the commands, and note in explained what each one replaces.
+
+        :param part: executor or dependency of the test, which is not changed
+        :param keys: names of the fields of part that hold a command
+        :return: a copy of part with the changed commands
+        """
         part = dict(part)
         for key in filter(part.get, keys):
             for match in reversed(_typed_in(part[key])):
@@ -149,6 +155,14 @@ def _made_up(test):
 
 
 def _is_example(test, name, details, lines):
+    """Tell if the default of an input is only an example, so that a user has to give a value. Without a default: if the input is needed.
+
+    :param test: the test, for its name
+    :param name: name of the input
+    :param details: what the file says about the input: default, description
+    :param lines: lines of all commands of the test
+    :return: True or False
+    """
     if details.get('default') is None:
         return not RE_NOT_NEEDED.search(f'{name} {details.get("description")}')
     value = str(details['default']).strip()
@@ -185,15 +199,23 @@ def _fill_in(value, examples):
 
 
 def _words(name):
+    """Return the words of a name in small letters. They are told apart by capitals, digits and other signs: userName1 gives user, name, 1."""
     return [word.lower() for word in re.findall(r'[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+', name)]
 
 
 def _is_a(kind, name):
+    """Tell what an input is by the last word of its name, a word "name" not counted.
+
+    :param kind: set of words, such as COMPUTER or ACCOUNT
+    :param name: name of the input
+    :return: True if the last word is in kind
+    """
     words = [word for word in _words(name) if word != 'name']
     return bool(words) and (words[-1] in kind)
 
 
 def _texts(test):
+    """Return all commands of the given test in one list: command, cleanup, and those of its dependencies. Empty ones are left out."""
     parts = [test['executor'].get('command'), test['executor'].get('cleanup_command')]
     parts += [part.get(key) for part in test.get('dependencies') or [] for key in ('prereq_command', 'get_prereq_command')]
     return [part for part in parts if part]

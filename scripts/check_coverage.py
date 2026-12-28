@@ -10,6 +10,10 @@ import sys
 
 
 def main():
+    """Join the coverage files of the test runs in this folder, and write the reports. Without such files it only says so.
+
+    :raises SystemExit: With the exit code of the first coverage command that fails
+    """
     files = glob.glob('.coverage.*')
     if not files:
         print('No coverage data files found, skipping combine')

@@ -3,6 +3,8 @@ from app.utility.base_parser import BaseParser, PARSER_SIGNALS_FAILURE
 
 
 class Parser(BaseParser):
+    """Marks a step as failed when PowerShell printed an error. The import gives this parser to abilities with a PowerShell executor."""
+
     checked_flags = ['FullyQualifiedErrorId']
 
     def parse(self, blob):
