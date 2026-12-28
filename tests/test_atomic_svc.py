@@ -643,7 +643,7 @@ class TestEveryAtomicTestOnDisk:
 
     async def test_a_command_starts_with_the_prereqs_of_its_test(self, atomic_svc, tests_on_disk, monkeypatch):
         """Every test can be imported. Its shells get the text of each prereq whole and in the order of the file, then its command runs."""
-        monkeypatch.setattr(LibraryOnTarget, 'set_up', lambda *_: '')  # stands in front of the prereqs, see test_atomic_library.py
+        monkeypatch.setattr(LibraryOnTarget, 'set_up', lambda *_: '')  # stands in front of the prereqs
         with_prereqs, wrong = 0, []
         for file, test in tests_on_disk:
             test = copy.deepcopy(test)
