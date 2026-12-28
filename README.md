@@ -11,73 +11,69 @@ Atomic-level detection validation
 
 ## Installation:
 
-The Atomic plugin ships with Caldera as a default plugin (a git submodule under `plugins/atomic`). To add it manually:
+Atomic comes with Caldera and is enabled by default. To add it manually:
 
 1. Clone this repository into Caldera's `plugins` folder: `cd <path to caldera>/plugins && git clone https://github.com/mitre/atomic.git`
-2. Stop Caldera. It writes its settings when it stops, so a change that you make in the file while it runs is lost.
-3. Enable the plugin by adding `- atomic` to the `plugins:` list in Caldera's `conf/local.yml` (or `conf/default.yml` if you start Caldera with `--insecure`).
-4. Start Caldera with `--build`, so that the web interface gets the page of the plugin.
+2. Stop Caldera and add `- atomic` to the `plugins` list in `conf/local.yml` (`conf/default.yml` before the first start and with `--insecure`).
+3. Start Caldera with `--build` to build the web UI with the page of the plugin.
 
-On first load the plugin automatically clones Red Canary's Atomic Red Team repository into `plugins/atomic/data/atomic-red-team` and imports the tests as abilities — no manual cloning, requirements file, or path configuration is required. The ATT&CK technique-to-tactic mapping is read from the `enterprise-attack.json` file bundled inside that same repository, so no separate CTI repository is needed. This first import takes a while, and Caldera is ready only after it.
+The first start clones the Atomic Red Team repository into `plugins/atomic/data/atomic-red-team` and imports the tests as abilities. The web interface answers when the log says `All systems ready`.
 
 ## Dependencies/Requirements:
 
-- `git` available on the PATH (used to clone the Atomic Red Team repository).
-- Access to github.com at the first start, and more than 500 MB of free disk space. Without access Caldera starts without the abilities, and the next start tries again.
-- Python dependencies are provided by Caldera core (e.g. PyYAML); the plugin has no separate requirements file or install step.
+- The Python packages of the core framework
+- `git`
+- Access to github.com and 500 MB+ of free disk space, for the first start. After a failed download, Caldera starts without the abilities and tries again at the next start.
 
 ## Getting Started:
 
 The page "atomic" under Plugins shows how many abilities the plugin has imported. Click "View Abilities" to see them on the abilities page. There you can filter them by tactic, technique and platform.
 
-To change an ability, click it, edit it and click "Save". To start over with the tests as they are in the repository, see "Import the tests again" below.
+To change an ability, click it, edit it and click "Save". To return to the tests of the repository, see "Import the tests again" below.
 
 ## Known Limitations:
 
 - ART tests only specify techniques they address. This plugin creates a mapping and import abilities under the corresponding tactic. Yet sometimes multiple tactics are a match, and we do not know which one the test addresses. This will be fixed in the future thanks to the ATT&CK sub-techniques. As of now, we use a new tactic category called "multiple".
-- The lines of a command, a cleanup or a prerequisite are joined into one: with `&&` for cmd, with `;` for the other shells. Lines that are comments are left out. A text in quotes on several lines keeps its line breaks in PowerShell, where they are written as `` `n ``. In sh it does not, so a here-document (`<< EOF`) does not work. If it is not clear where a PowerShell statement ends, each line gets a `;` and the log has a warning with the name of the test.
-- The prerequisites of an ART test run on the agent, in front of the command of the ability: each check, and the installation if the check fails. This can download and install programs. A prerequisite is left out if its installation only prints a text, if its check has no `exit`, or if it cannot be started from the shell of the command (the log then has a warning).
-- ART tests are not full adversary attack chains/ emulations.
-- Some ART tests are incomplete.
-- The files of the Atomic Red Team repository that a test names are payloads of the ability. A folder brings all its files, and a test that names a folder with more than 50 files is left out, with a warning in the log. A file that cannot be read, or a link that leads out of the repository, is not sent; the log has a warning.
-- A test that cannot be read is left out, and the log has a warning with its name. A whole file is left out, with its name in the log, if it is no valid YAML or has no list of tests or no technique; all other files are imported. If `enterprise-attack.json` is missing or cannot be read, the tests are imported with the tactic `redcanary-unknown`; an entry of this file that cannot be read costs only its own technique the tactic. A test is also left out if its command or cleanup has the signs `]}` anywhere behind a variable, because some versions of Caldera read that as a limit of the variable and then cannot plan the operation. The log also has a warning if a test names a file of the repository in a way that the plugin does not understand: with a path that it cannot follow, or with the technique (`T1234`) and the name of the file as two separate texts. The file is then not a payload. A file whose name the test puts together in another way gets no warning.
-- Caldera escapes spaces, quote marks and special signs such as `$`, `#`, `@`, `%` or `?` in a value for a variable; which signs, depends on the shell. In a text in quotes, or in a prerequisite that runs in another shell, the escape signs can stay in the value: `lab pc` can arrive as `lab\ pc`. This matters for passwords. A quote mark can also end a prerequisite too early, and then the whole ability fails. Letters, digits and the signs `. _ - / :` always arrive as they are.
+- The lines of a command, a cleanup or a prerequisite are joined into one: with `&&` for cmd, with `;` for the other shells. Comment lines are left out. PowerShell texts in quotes keep their line breaks, written as `` `n ``. In sh a here-document (`<< EOF`) becomes one line too, and its command fails.
+- The prerequisites of an ART test run on the agent, in front of the command of the ability: each check, and the installation if the check fails. This can download and install programs. A prerequisite whose installation only prints a text, or whose check has no `exit`, is left out.
+- The files of the Atomic Red Team repository that a test names are payloads of the ability. A test that names a folder with more than 50 files is left out.
+- The log names each test and file that is left out, and why. A test with `]}` behind a variable is one of them.
+- Tests are imported with the tactic `redcanary-unknown` if the technique is missing from `enterprise-attack.json` of the repository.
+- Caldera escapes spaces, quote marks and special signs such as `$`, `#`, `@`, `%` or `?` in a value for a variable. In a text in quotes, or in a prerequisite that runs in another shell, the escape signs can stay in the value: `lab pc` can arrive as `lab\ pc`. Check passwords with such signs. Letters, digits and the signs `. _ - / :` arrive as they are.
 
 ## Files on the target:
 
-`PathToAtomicsFolder` is a folder that no target has, and so is the folder where Atomic Red Team installs itself (`C:\AtomicRedTeam`, `~/AtomicRedTeam` or `/tmp/AtomicRedTeam`). The plugin writes a real one instead:
+The plugin uses these folders in place of `PathToAtomicsFolder` and of the folder where Atomic Red Team installs itself:
 
-| | Windows | Linux, macOS |
+| | Windows | Linux, MacOS |
 |---|---|---|
-| Files of the ability, in the order of the repository | `C:\caldera-<paw>\<start of the ability id>` | `/tmp/caldera-<paw>/<start of the ability id>` |
-| `ExternalPayloads`: what prerequisites download, for all abilities of the agent | `C:\caldera-<paw>\ExternalPayloads` | `/tmp/caldera-<paw>/ExternalPayloads` |
+| Files of the ability | `C:\caldera-<paw>\<start of the ability id>` | `/tmp/caldera-<paw>/<start of the ability id>` |
+| `ExternalPayloads`: downloads of the prerequisites, for all abilities of the agent | `C:\caldera-<paw>\ExternalPayloads` | `/tmp/caldera-<paw>/ExternalPayloads` |
 
-The ability copies its payloads there before anything else, and its cleanup removes its own folder. In cmd and PowerShell the folder stays if the cleanup of the test itself ends early with `exit`. `ExternalPayloads` stays, so that nothing is downloaded twice; delete it when you are done. The user of the agent needs the right to write there.
-
-The description of an ability is the text of the test. Where it mentions `PathToAtomicsFolder`, it means the folder of the ability.
+The user of the agent needs write access there. The cleanup of an ability removes its own folder; in cmd and PowerShell the folder stays if the cleanup of the test itself ends early with `exit`. `ExternalPayloads` stays: delete it when you are done.
 
 ## Values that you have to give:
 
-Some tests come with a value that is only an example, such as `/path/to/script`, `target.example.com` or `DOMAIN\user`, or with none. Such a value is a variable of the ability, for example `#{atomic.T1105.remote_host}`. The description of the ability lists its variables under "Needs a value for", with the example of the test. Add a fact with the same name (`atomic.T1105.remote_host`) and your value to the fact source of the operation. Without a value the ability does not run. The report of the operation then only says that a fact is missing; the steps of the operation (`/api/v2/operations/<id>/steps`) name it. Give the value before the operation starts: once the planner has no more steps, a new value does not start the ability any more. A default that works as it is, such as a file in `/tmp`, stays filled in.
+Some tests come with an example value, such as `/path/to/script`, `target.example.com` or `DOMAIN\user`, or with an empty one. Such a value is a variable of the ability, for example `#{atomic.T1105.remote_host}`. The description of the ability lists its variables under "Needs a value for", with the example of the test.
 
-Tests of one technique share a variable if they have the same input with the same example. For a password, the account and the computer of the test must also be the same. Otherwise the name ends with a number.
+Before you start the operation, add a fact with the same name (`atomic.T1105.remote_host`) and your value to its fact source. The ability runs once all its variables have a value. The steps of the operation (`/api/v2/operations/<id>/steps`) name a missing fact.
 
-The numbers follow the order of the tests in the repository. After an import of a newer version, a number can belong to another test: compare the descriptions with your facts before you use them again.
+Tests of one technique share a variable if they have the same input with the same example; for a password, the account and the computer of the test are the same too. Other variables of that name end with a number. The numbers follow the order of the tests in the repository: after a new import, compare the descriptions with your facts before you use them again.
 
 ## Import the tests again:
 
-The tests are imported only once. An import that did not get to its end, because Caldera was stopped or the disk was full, starts from the beginning at the next start. A server that already has the abilities of an import keeps them after an update of this plugin. They are in two places: in the folder `plugins/atomic/data/abilities` and in the saved state of Caldera. If you only delete the folder, every old ability whose test has changed since then comes back beside the new one. So Caldera has to start once without the plugin:
+The tests are imported once, and the abilities stay after an update of the plugin. A new import first brings `plugins/atomic/data/atomic-red-team` to the latest commit on GitHub, which replaces your own changes in that folder. To import your own version of the tests, keep a copy of it and delete the `.git` folder in `plugins/atomic/data/atomic-red-team`: the plugin then imports the folder as it is.
+
+To import the tests again:
 
 1. Stop Caldera as usual, so that it saves its state.
 2. If you changed abilities of this plugin, keep a copy of `plugins/atomic/data/abilities`: your changes are in there.
-3. Delete the folder `plugins/atomic/data/abilities`.
-4. Take the line `- atomic` out of the `plugins:` list in your settings file (`conf/local.yml`, or `conf/default.yml` if you start Caldera with `--insecure`).
+3. Delete the folder `plugins/atomic/data/abilities`. To repair an incomplete download, also delete `plugins/atomic/data/atomic-red-team`.
+4. Take the line `- atomic` out of the `plugins` list in your settings file (`conf/local.yml`, or `conf/default.yml` with `--insecure`).
 5. Start Caldera, wait until it is ready, and stop it again. This removes the old abilities from the saved state.
-6. Put the line `- atomic` back and start Caldera. The import takes a while.
-7. Make your own changes again in the new abilities. A file from your copy would bring the old command back.
+6. Put the line `- atomic` back and start Caldera.
+7. Make your own changes again in the new abilities. Use your copy to read them: a file from it brings the old command back.
 
-If the first download was cut off with an older version of this plugin, `plugins/atomic/data/atomic-red-team` can stay incomplete, and then some or all abilities are missing. This version does not repair such a folder: in step 3 delete both `plugins/atomic/data/atomic-red-team` and `plugins/atomic/data/abilities`, and the plugin downloads and imports everything again.
+Use the version of Caldera that comes with this version of the plugin. An ability keeps its id if its test is unchanged. An ability with a changed test has a new id: add it to your adversary profiles again.
 
-This needs the version of Caldera that comes with this version of the plugin; an older one keeps the abilities of a plugin that is not in the list.
-
-An ability keeps its id if its test did not change, so adversary profiles find it again. If the test did change, the ability has a new id: add it to your profiles again.
+[Read the full docs](https://caldera.readthedocs.io/en/latest/Plugin-library.html#atomic)
