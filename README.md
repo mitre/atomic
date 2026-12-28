@@ -2,7 +2,7 @@
 
 ## Overview:
 
-The Atomic plugin converts Red Canary’s Atomic Red Team tests from their open-source GitHub repository into CALDERA abilities for granular ATT&CK simulation.
+The Atomic plugin converts Red Canary’s Atomic Red Team tests from their open-source GitHub repository into Caldera abilities for granular ATT&CK simulation.
 
 - [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team)
 
@@ -11,62 +11,26 @@ Atomic-level detection validation
 
 ## Installation:
 
-The Atomic plugin ships with CALDERA as a default plugin (a git submodule under
-`plugins/atomic`). To add it manually:
+The Atomic plugin ships with Caldera as a default plugin (a git submodule under `plugins/atomic`). To add it manually:
 
-1. Clone this repository into CALDERA's `plugins` folder:
-`cd <path to caldera>/plugins`
-`git clone https://github.com/mitre/atomic.git`
-2. Enable the plugin by adding `- atomic` to the `plugins:` list in CALDERA's
-`conf/local.yml` (or `conf/default.yml`).
-3. Restart CALDERA.
+1. Clone this repository into Caldera's `plugins` folder: `cd <path to caldera>/plugins && git clone https://github.com/mitre/atomic.git`
+2. Stop Caldera. It writes its settings when it stops, so a change that you make in the file while it runs is lost.
+3. Enable the plugin by adding `- atomic` to the `plugins:` list in Caldera's `conf/local.yml` (or `conf/default.yml` if you start Caldera with `--insecure`).
+4. Start Caldera with `--build`, so that the web interface gets the page of the plugin.
 
-On first load the plugin automatically clones Red Canary's Atomic Red Team
-repository into `plugins/atomic/data/atomic-red-team` and imports the tests as
-abilities — no manual cloning, requirements file, or path configuration is
-required. The ATT&CK technique-to-tactic mapping is read from the
-`enterprise-attack.json` file bundled inside that same repository, so no separate
-CTI repository is needed. (This first import takes a while; see "Getting Started"
-below.)
+On first load the plugin automatically clones Red Canary's Atomic Red Team repository into `plugins/atomic/data/atomic-red-team` and imports the tests as abilities — no manual cloning, requirements file, or path configuration is required. The ATT&CK technique-to-tactic mapping is read from the `enterprise-attack.json` file bundled inside that same repository, so no separate CTI repository is needed. This first import takes a while, and Caldera is ready only after it.
 
 ## Dependencies/Requirements:
 
 - `git` available on the PATH (used to clone the Atomic Red Team repository).
-- Python dependencies are provided by CALDERA core (e.g. PyYAML); the plugin has
-no separate requirements file or install step.
+- Access to github.com at the first start, and more than 500 MB of free disk space. Without access Caldera starts without the abilities, and the next start tries again.
+- Python dependencies are provided by Caldera core (e.g. PyYAML); the plugin has no separate requirements file or install step.
 
 ## Getting Started:
 
-The first time you access the Atomic plugin you will need to import the Atomic Red Team YAML files to populate Atomic Caldera's database. To do this click the "Add Abilities" button. Adding the abilities for the first time will take some time to complete, please be patient, the status will update when the import is completed.
- 
-### Selecting an Ability
-To select an ability:
-1. First select a tactic "Select ATT&CK tactic" drop down.
-2. Next select the ability from the "Select ability" drop down.
- 
-After you have selected an ability you can use the left and right arrows to quickly move through the list of available abilities related to the selected tactic.
-### Saving an Ability
-If you have made changes to an ability and wish to save them:
-1. Click the "Save Ability" button.
- 
-### Saving Variables
-If you have made changes to variables and wish to save them:
-1. Click the "Save Variables" button.
- 
-### Export a Single Ability
-If you wish to export the selected ability only to Stockpile:
-1. Click the Export Ability button.
-  
-### Export All Abilities
-If you wish to export all of the abilities from Atomic Caldera to Stockpile:
-1. Click the Export All Abilities button.
- 
-### Reloading Data (i.e. Start over)
-If you wish to delete everything that has been imported and wish to start over, do so by:
-1. Click the Reload Abilities button
-2. Click the Yes button.
- 
-After clicking yes, it will then take some time for the abilities to complete reloading. NOTE: It is necessary to restart Caldera to view the new abilities. At the moment there is no way to force Chain to reload its database from the GUI.
+The page "atomic" under Plugins shows how many abilities the plugin has imported. Click "View Abilities" to see them on the abilities page. There you can filter them by tactic, technique and platform.
+
+To change an ability, click it, edit it and click "Save". To start over with the tests as they are in the repository, see "Import the tests again" below.
 
 ## Known Limitations:
 
@@ -76,7 +40,7 @@ After clicking yes, it will then take some time for the abilities to complete re
 - ART tests are not full adversary attack chains/ emulations.
 - Some ART tests are incomplete.
 - The files of the Atomic Red Team repository that a test names are payloads of the ability. A folder brings all its files, and a test that names a folder with more than 50 files is left out, with a warning in the log. A file that cannot be read, or a link that leads out of the repository, is not sent; the log has a warning.
-- A test that cannot be read is left out, and the log has a warning with its name. A whole file is left out, with its name in the log, if it is no valid YAML or has no list of tests or no technique; all other files are imported. If `enterprise-attack.json` is missing or cannot be read, the tests are imported with the tactic `redcanary-unknown`; an entry of this file that cannot be read costs only its own technique the tactic. A test is also left out if its command or cleanup has the signs `]}` anywhere behind a variable, because Caldera reads that as a limit of the variable and could not plan the operation. The log also has a warning if a test names a file of the repository in a way that the plugin does not understand: with a path that it cannot follow, or with the technique (`T1234`) and the name of the file as two separate texts. The file is then not a payload. A file whose name the test puts together in another way gets no warning.
+- A test that cannot be read is left out, and the log has a warning with its name. A whole file is left out, with its name in the log, if it is no valid YAML or has no list of tests or no technique; all other files are imported. If `enterprise-attack.json` is missing or cannot be read, the tests are imported with the tactic `redcanary-unknown`; an entry of this file that cannot be read costs only its own technique the tactic. A test is also left out if its command or cleanup has the signs `]}` anywhere behind a variable, because some versions of Caldera read that as a limit of the variable and then cannot plan the operation. The log also has a warning if a test names a file of the repository in a way that the plugin does not understand: with a path that it cannot follow, or with the technique (`T1234`) and the name of the file as two separate texts. The file is then not a payload. A file whose name the test puts together in another way gets no warning.
 - Caldera escapes spaces, quote marks and special signs such as `$`, `#`, `@`, `%` or `?` in a value for a variable; which signs, depends on the shell. In a text in quotes, or in a prerequisite that runs in another shell, the escape signs can stay in the value: `lab pc` can arrive as `lab\ pc`. This matters for passwords. A quote mark can also end a prerequisite too early, and then the whole ability fails. Letters, digits and the signs `. _ - / :` always arrive as they are.
 
 ## Files on the target:
