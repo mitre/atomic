@@ -206,6 +206,14 @@ class TestLibraryPaths:
         ability, = await convert(make_test('a', text))
         assert problems_of(ability) == [] and [name[7:] for *_, payloads in parts_of(ability) for name in payloads] == files
 
+    @pytest.mark.parametrize('command, files', [
+        ('Import-Module "$PathToAtomicsFolder\\T1234\\src\\a.sh"', ['a.sh']), ("sh -c 'PathToAtomicsFolder/T1234/src/a.sh'", ['a.sh']),
+        ('run PathToAtomicsFolder/T1234/src/a.sh PathToAtomicsFolder/T1234/bin/Tool.exe', ['a.sh', 'Tool.exe'])
+    ])
+    async def test_every_existing_file_is_imported(self, convert, command, files):
+        ability, = await convert(make_test('a', command, *(('powershell', 'windows') if '\\' in command else ('sh', 'linux'))))
+        assert problems_of(ability) == [] and sorted(name[7:] for *_, payloads in parts_of(ability) for name in payloads) == sorted(files)
+
     @pytest.mark.parametrize('text, expected', [
         ('$x = $PathToAtomicsFolder + "\\T1234\\bin\\Tool.exe"', '$x = \'{}\' + "\\T1234\\bin\\Tool.exe"'),
         ('& (Join-Path $PathToAtomicsFolder "\\T1234\\bin\\Tool.exe")', '& (Join-Path {} "\\T1234\\bin\\Tool.exe")'),
